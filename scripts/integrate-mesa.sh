@@ -302,9 +302,15 @@ if [ "$PANTHOR_WANT" = 1 ]; then
     "panthor_dri.so 未产出：$MESA_TAG 没能开出 CSF 入口，RK3588 的 GPU 只剩 swrast（桌面纯软渲染）。查 src/gallium/targets/dril/meson.build 是否含 panthor_dri.so"
   # 光有名字不够：megadriver 里必须真有 __driDriverGetExtensions_panthor 这个 loader 入口，
   # 否则 DRM 驱动名 panthor 打开的 render 节点找不到用户态驱动（dmesg 正常但 glxinfo 软渲染）
+  #
+  # 注意：这里不能在 chroot 里用 `readelf --dyn-syms` 校验。openEuler minimal rootfs
+  # 默认不带 binutils（本脚本工具链清单也没装 readelf），`cr "readelf ... | grep -c || true"`
+  # 会因 readelf 不存在 → 管道空 → _sym=0，把编译好的 Mesa 误判成「入口没编进去」而 die。
+  # 动态符号名在 .dynstr 段里是明文，直接在宿主机侧 grep -a 搜 megadriver 二进制即可，
+  # 既不需要 binutils，也不需要 chroot，实测 grep -a 与 readelf 对同一符号命中数一致。
   _tgt=$(readlink -f "$DRI/panthor_dri.so" 2>/dev/null || echo "$DRI/panthor_dri.so")
   _rel="${_tgt#"$R"}"
-  _sym=$(cr "readelf -W --dyn-syms $_rel 2>/dev/null | grep -c __driDriverGetExtensions_panthor || true")
+  _sym=$(grep -a -c '__driDriverGetExtensions_panthor' "$_tgt" 2>/dev/null || echo 0)
   _sym=${_sym//[!0-9]/}; _sym=${_sym:-0}
   [ "${_sym:-0}" -ge 1 ] || die \
     "panthor_dri.so 存在但里面没有 __driDriverGetExtensions_panthor 符号（$_rel）—— 这份 Mesa 的 panthor 入口没编进去"
