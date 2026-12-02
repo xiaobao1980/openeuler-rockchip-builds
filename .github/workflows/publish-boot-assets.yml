@@ -111,9 +111,12 @@ jobs:
             URL="$IMAGE_URL"
           else
             if [ -z "$TAG" ]; then
-              # 取最近一个含 *.img.xz 的 Release
-              TAG=$(gh release list --repo "$REPO" -L 30 --json tagName,assets \
-                    --jq '.[] | select(any(.assets[]; .name|endswith(".img.xz"))) | .tagName' \
+              # 取最近一个含 *.img.xz 的 Release。
+              # 注意：gh release list 的 --json 不支持 assets 字段（只有 tagName/isLatest 等），
+              # 老写法 `--json tagName,assets` 在 runner 上直接报 "Unknown JSON field: assets"
+              # 并 exit 1。改用 gh api 拉 releases（含 assets），一次请求即可筛出目标 tag。
+              TAG=$(gh api "repos/$REPO/releases?per_page=30" \
+                    --jq '.[] | select(any(.assets[]?; .name | endswith(".img.xz"))) | .tag_name' \
                     | awk 'NR==1')
               [ -n "$TAG" ] || { echo "::error::$REPO 里没有含 *.img.xz 的 Release"; exit 1; }
               echo "自动选择 Release: $TAG"
