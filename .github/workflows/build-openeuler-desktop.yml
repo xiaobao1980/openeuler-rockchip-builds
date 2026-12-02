@@ -58,6 +58,21 @@ on:
           - disabled
           - permissive
           - enforcing
+      panthor:
+        description: "RK3588/3588s 的 GPU 设备树（其余 SoC 此选项无操作）：Mali-G610 是 Valhall/CSF，panfrost 不认；实测 dtb 里 gpu@fb000000（arm,mali-valhall）是 okay、同地址的 gpu-panthor@fb000000 是 disabled，rockchip-rk3588-panthor-gpu.dtbo 就是把两者对调。auto=构建期 fdtoverlay 预叠成新 dtb（vendor U-Boot 2017.09 不认 extlinux 的 fdtoverlays，只写那行会静默失效）；overlay=只写 fdtoverlays 行（需 U-Boot ≥ 2022.01）；merged=预叠失败即报错；off=不动。四层链路的设备树由本选项负责，内核 panthor.ko 随 vendor 内核、CSF 固件 arm/mali/*/mali_csffw.bin 与 overlay 目录都在 boot 资产里（重跑 publish-boot-assets.yml），用户态由 integrate-mesa.sh 自动按 SoC 取 mesa-25.0.7（< 24.1 无 pan_csf.c，出不了 panthor_dri.so）；3528 是 Mali-450，走 lima"
+        type: choice
+        required: false
+        default: "auto"
+        options:
+          - "auto"
+          - "overlay"
+          - "merged"
+          - "off"
+      cn_repo:
+        description: "国内软件源：构建期把 rootfs 的 dnf 源换成国内镜像（aliyun→ustc→tuna→nju 实测选优），并随镜像出厂，烧完即可 dnf。关掉则沿用镜像自带的官方源"
+        type: boolean
+        required: false
+        default: true
       cma_override:
         description: "覆盖 CMA（留空=按 SoC 自动：3528/3566/3568→128M, 3576→256M, 3588→512M）"
         type: string
@@ -186,8 +201,15 @@ jobs:
       TIMESYNC_BOOT: "1"
       # 桌面集成开关（build-image.sh 据此调用 integrate-desktop.sh）
       # desktop,mesa：openEuler 仓库的 mesa 不带 panfrost_dri.so（.102 实测），
-      # 桌面 GL 必须额外烘焙自编 Mesa 24.0.3（见 scripts/integrate-mesa.sh）
+      # 桌面 GL 必须额外烘焙自编 Mesa（见 scripts/integrate-mesa.sh）：
+      #   Bifrost(3566/3568/3576) → mesa-24.0.3（板端实测 GL_RENDERER='Mali-G52 r1 (Panfrost)'）
+      #   rk3588/rk3588s          → mesa-25.0.7（Mesa < 24.1 没有 pan_csf.c，出不了 panthor_dri.so）
       INTEGRATE: "desktop,mesa"
+      # 国内 dnf 源：构建期换源 + 随镜像出厂（build-image.sh §6b / scripts/switch-cn-repo.sh）
+      CN_REPO: ${{ inputs.cn_repo && '1' || '0' }}
+      # RK3588/3588s 的 GPU 设备树切换（构建期 fdtoverlay 预叠，见 build-image.sh §4）
+      # auto=能叠就叠 / merged=必须预叠 / overlay=只写 extlinux fdtoverlays / off=不动；其余 SoC 不触发
+      PANTHOR: ${{ inputs.panthor == 'off' && '0' || inputs.panthor }}
       DESKTOP_FLAVOR: ${{ inputs.desktop }}
       MPV_X11: "1"
       KIOSK: ${{ inputs.kiosk && '1' || '0' }}
@@ -215,8 +237,8 @@ jobs:
           sudo apt-get update -qq
           # lvm2：openEuler 整机镜像根分区在 LVM 里，缺 vgchange 根本无法挂载
           sudo apt-get install -y -qq --no-install-recommends \
-            xz-utils zstd e2fsprogs gdisk parted lvm2 rsync qemu-utils jq
-          for t in xz zstd mkfs.ext4 sgdisk partprobe vgchange rsync qemu-img jq od; do
+            xz-utils zstd e2fsprogs gdisk parted lvm2 rsync qemu-utils jq device-tree-compiler
+          for t in xz zstd mkfs.ext4 sgdisk partprobe vgchange rsync qemu-img jq od dtc fdtoverlay; do
             printf '%-10s %s\n' "$t" "$(command -v $t || echo MISSING)"
           done
 
@@ -296,6 +318,17 @@ jobs:
           KVER=$(sed -n 's/^KERNEL_VER=//p' work/board.resolved.conf)
           echo "实际内核: $KVER"
           echo "kver=$KVER" >> "$GITHUB_OUTPUT"
+          # GPU 设备树处置（仅 rk3588/rk3588s 非 off）：merged=构建期已预叠进 dtb_active，
+          # fdtoverlays=交给 U-Boot（需 ≥2022.01），missing=资产里没 dtbo
+          PST=$(sed -n 's/^PANTHOR_STATE=//p' work/board.resolved.conf)
+          DATB=$(sed -n 's/^DTB_ACTIVE=//p' work/board.resolved.conf)
+          PFW=$(sed -n 's/^PANTHOR_FW=//p' work/board.resolved.conf)
+          MVER=$(sed -n 's/^MESA_VER=//p' work/board.resolved.conf)
+          echo "gpu=${PST:-off}" >> "$GITHUB_OUTPUT"
+          echo "dtb_active=${DATB:-}" >> "$GITHUB_OUTPUT"
+          echo "csf_fw=${PFW:-n/a}" >> "$GITHUB_OUTPUT"
+          echo "mesa=${MVER:-?}" >> "$GITHUB_OUTPUT"
+          echo "Panthor：state=${PST:-off} dtb=${DATB:-} 固件=${PFW:-n/a} Mesa=${MVER:-?}"
           # 镜像名不带 run number（用户要求）。同日重复构建会产出同名文件：
           # Release 上传走 --clobber 覆盖旧版，run 编号在 Release 标题里可追溯。
           NAME="openEuler-${OE_VER}-${BOARD}-desktop-${KVER%%-*}-${DATE}.img"
@@ -331,6 +364,7 @@ jobs:
           桌面组合：${DESKTOP_FLAVOR}（both=UKUI+labwc 都装，默认进 labwc/Wayland；x11=仅 UKUI；wayland=仅 labwc）
           显示管理器：lightdm，预设管理员 \`${ADMIN_USER:-iot}\` 自动登录桌面
           SELinux：${SELINUX_MODE}   CMA：${CMA_OVERRIDE:-auto}
+          GPU 设备树（panthor）：${{ steps.pack.outputs.gpu }}${{ steps.pack.outputs.dtb_active && format('（fdt 指向 {0}）', steps.pack.outputs.dtb_active) || '' }}   CSF 固件：${{ steps.pack.outputs.csf_fw }}   Mesa 用户态：${{ steps.pack.outputs.mesa }}
 
           ### 烧写
           \`\`\`

@@ -9,9 +9,35 @@
 #     mesa-dri-drivers 里只有 swrast/kms_swrast，全盘找不到 panfrost_dri.so
 #     → mpv --vo=gpu 初始化 GPU 上下文失败，桌面 GL 只能软渲染。
 #   - 正解（真机已验证：GL_RENDERER='Mali-G52 r1 (Panfrost)'，4K60 稳定）：
-#     自编 Mesa 24.0.3（panfrost gallium，llvm=disabled），装 /usr/local，
-#     靠 LIBGL_DRIVERS_PATH 让系统 libGL/libEGL/libgbm 加载 panfrost_dri.so。
+#     自编 Mesa（gallium=panfrost，llvm=disabled），装 /usr/local，
+#     靠 LIBGL_DRIVERS_PATH 让系统 libGL/libEGL/libgbm 加载 *_dri.so。
 #
+# ----------------------------------------------------------------------------
+# 版本门：Mesa 用户态必须跟 SoC 的 GPU 架构匹配（2026-12-01 逐 tag 源码取证）
+#
+#   Bifrost（rk3566/3568/3562/3528 = Mali-G52，rk3576 = Mali-G52 MC3）走 panfrost
+#   的 Job Manager 路径，mesa-24.0.3 已在板端 .102 实测 → 沿用，不做无谓升级。
+#
+#   Valhall/CSF（rk3588/3588s = Mali-G610）必须由 panthor 内核驱动 + CSF 前端接管。
+#   Mesa 里没有独立的 panthor gallium 驱动（src/gallium/drivers 下只有 panfrost），
+#   CSF 前端在 src/gallium/drivers/panfrost/pan_csf.c：
+#     mesa-24.0.3  该文件不存在（404）→ 只有 swrast，桌面纯软渲染
+#     mesa-24.1.7  37,705 字节 / 38 处 panthor 引用；targets/dri/target.c 里
+#                  #if defined(GALLIUM_PANFROST) 同时 DEFINE_LOADER_DRM_ENTRYPOINT(panfrost) 和 (panthor)
+#     mesa-24.2.8 起改成 targets/dril/meson.build 一行
+#                  [with_gallium_panfrost, ['panfrost_dri.so', 'panthor_dri.so']]
+#                  —— 只开 gallium=panfrost 就会同时装出 panthor_dri.so（libdril_dri.so 的符号链接）
+#   所以 panthor 用户态的硬门槛是 **Mesa >= 24.1**，本脚本对 rk3588/rk3588s 取
+#   mesa-25.0.7（与板卡那份 Armbian 同代，pan_csf.c 已增长到 54,460 字节）。
+#
+#   编译期不需要新 libdrm：panthor 的 UAPI 头 Mesa 自带（include/drm-uapi/panthor_drm.h，
+#   25.0.7 = 29,420 字节），且 pan_csf.c 一律走裸 drmIoctl(DRM_IOCTL_PANTHOR_*)，
+#   不调用 libdrm 的 panthor 包装函数。openEuler 24.03-LTS-SP4 仓库实测：
+#   libdrm 2.4.124 / meson 1.5.2 / ninja 1.11.1 / python3-mako 1.3.5 —— 全部够用，
+#   25.0.7 用到的 -D 选项（gallium-drivers/llvm/glx/platforms/egl/gbm/opengl/gles1/
+#   gles2/glvnd/libunwind/lmsensors/valgrind）在 25.0.7 的 meson_options.txt 里都还在。
+# ----------------------------------------------------------------------------
+
 # 与 integrate-iot.sh / integrate-desktop.sh 同接口：
 #   sudo bash integrate-mesa.sh <rootfs目录>
 #   由 build-image.sh 在 chroot 已挂载的前提下调用（INTEGRATE=mesa）；
@@ -21,6 +47,7 @@
 #
 # 产物：
 #   /usr/local/lib64/dri/panfrost_dri.so   GPU 硬件 GL（Mali-G52 MC3 / Bifrost）
+#   /usr/local/lib64/dri/panthor_dri.so    仅 Mesa >= 24.1：RK3588 的 Mali-G610 / CSF
 #   /usr/local/lib64/dri/swrast_dri.so     软渲染兜底（softpipe，无 llvm 依赖）
 #   /usr/local/lib64/libGL|libEGL|libgbm|libgallium ...
 #   /etc/environment + /etc/profile.d/mesa-panfrost.sh   预置 LIBGL_DRIVERS_PATH
@@ -30,14 +57,57 @@ set -euo pipefail
 
 R="${1:?用法: $0 <rootfs目录>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MESA_TAG="mesa-24.0.3"
-SRC="$R/opt/rk-src"
-mkdir -p "$SRC"
+# FAMILY 由 build-image.sh 注入（board-resolve.sh 的 SoC 家族）；手工单跑时可自行 export。
+FAMILY="${FAMILY:-}"
 
+# 日志/退出函数必须先于下面的版本门定义：set -e 下「die: 未找到命令」会让脚本以 127
+# 退出，报错信息全丢，只剩一条看不懂的失败
 log()  { printf '\n\033[1;35m[MESA] %s\033[0m\n' "$*"; }
 info() { printf '      %s\n' "$*"; }
 warn() { printf '\033[1;33m[MESA-WARN] %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31m[MESA-ERR] %s\033[0m\n' "$*" >&2; exit 1; }
+
+# 版本比较只用整数，别引外部工具：mesa-24.10 这类两位数 minor 用字符串比较会判错
+panthor_capable() {
+  local v="${1#mesa-}" M m
+  M="${v%%.*}"; v="${v#*.}"; m="${v%%.*}"
+  case "$M$m" in *[!0-9]*) return 2 ;; esac
+  [ "$M" -gt 24 ] || { [ "$M" -eq 24 ] && [ "$m" -ge 1 ]; }
+}
+
+# 显式 MESA_TAG 优先（回归验证/临时回退用），否则按 SoC 家族选
+if [ -z "${MESA_TAG:-}" ]; then
+  case "$FAMILY" in
+    rk3588|rk3588s) MESA_TAG="mesa-25.0.7" ;;   # 需要 panthor 用户态
+    *)              MESA_TAG="mesa-24.0.3" ;;   # Bifrost：板端已实测的组合
+  esac
+fi
+
+PANTHOR_WANT=0
+case "$FAMILY" in rk3588|rk3588s) PANTHOR_WANT=1 ;; esac
+# 3588 上配一个不带 CSF 前端的 Mesa = 桌面纯软渲染，与其静默出厂不如当场失败
+if [ "$PANTHOR_WANT" = 1 ]; then
+  if ! panthor_capable "$MESA_TAG"; then
+    die "FAMILY=$FAMILY 需要 panthor 用户态，但 MESA_TAG=$MESA_TAG 不带 CSF 前端（早于 mesa-24.1 或版本号无法判定；24.0.3 没有 src/gallium/drivers/panfrost/pan_csf.c，装不出 panthor_dri.so）。用 mesa-25.0.7 或更高的 mesa-<maj.min>。"
+  fi
+elif [ "$FAMILY" = "" ]; then
+  warn "未注入 FAMILY：按 Bifrost 处理（$MESA_TAG）。RK3588 必须让 build-image.sh 传 FAMILY=rk3588*，否则不会有 panthor_dri.so"
+fi
+
+# gallium 驱动清单按 SoC 的 GPU 架构选（compatible 逐块 dtb 实测自卡上 boot 分区）：
+#   arm,mali-bifrost     → panfrost  3566/3568/3576/3562（Mali-G52/G31/G57）
+#   arm,mali-valhall-csf → panfrost  3588/3588s —— 同一个驱动带 CSF 前端，
+#                          24.2+ 的 targets/dril 会把 panthor_dri.so 一起装出来
+#   arm,mali-450         → lima      3528（Mali-450 MP2，比 Bifrost 早一代，panfrost 不认；
+#                          vendor 内核带 lima.ko，缺 lima_dri.so 就永远只有 swrast）
+GALLIUM="${GALLIUM:-panfrost,swrast}"
+DRI_EXPECT=(panfrost swrast)
+case "$FAMILY" in
+  rk3528) GALLIUM="lima,swrast"; DRI_EXPECT=(lima swrast) ;;
+esac
+
+SRC="$R/opt/rk-src"
+mkdir -p "$SRC"
 
 [ "$(id -u)" = 0 ] || die "需要 root（要 chroot + mount）"
 [ -d "$R/etc" ] || die "$R 不像 rootfs"
@@ -93,7 +163,8 @@ dnf_install_loose() {
 }
 
 log "目标系统: $(grep -E '^(PRETTY_NAME)=' "$R/etc/os-release" | cut -d= -f2- | tr -d '"')"
-log "Mesa 版本: $MESA_TAG（gallium=panfrost,swrast；llvm=disabled）"
+log "SoC 家族: ${FAMILY:-未注入} → gallium=$GALLIUM$([ "$PANTHOR_WANT" = 1 ] && echo '（含 panthor/CSF 入口）')"
+log "Mesa 版本: $MESA_TAG（llvm=disabled）"
 
 # ---------------------------------------------------------------------------
 # 0. dnf 源修复（必须先于任何 dnf install）
@@ -121,7 +192,11 @@ dnf_install_loose \
   libXrandr-devel libXxf86vm-devel libxshmfence-devel
 
 _LDRM=$(cr 'pkg-config --modversion libdrm' 2>/dev/null | tail -1 || echo '?')
-info "libdrm(系统): $_LDRM（Mesa 24.0.3 需 >=2.4.119；不足时 meson 会给出明确报错）"
+_MSN=$(cr 'meson --version' 2>/dev/null | tail -1 || echo '?')
+# 顶层 meson.build 里 _drm_ver 三个 tag（24.1.7/24.2.8/25.0.7）都是 2.4.109，
+# SP4 仓库给的是 2.4.124；panthor 的 UAPI 头由 Mesa 自带，所以 libdrm 不是瓶颈。
+info "libdrm(系统): ${_LDRM}（Mesa 侧门槛 2.4.109；panthor 走裸 ioctl + Mesa 自带 drm-uapi 头）"
+info "meson: ${_MSN}（Mesa 25.x 需 >= 1.0，SP4 仓库 1.5.2）"
 # X11 头是 glx=dri + platforms=x11 的硬依赖，缺失时 meson 报得含糊，这里提前拦下
 cr 'pkg-config --exists x11 && pkg-config --exists xcb && pkg-config --exists xcb-dri3 && pkg-config --exists xrandr' \
   || die "X11/XCB 开发头缺失（libX11-devel/libxcb-devel/libXrandr-devel 未装上），meson 无法配置 glx=dri"
@@ -162,7 +237,7 @@ assert_src_tag "$SRC/mesa-src" "$MESA_TAG"
 # ---------------------------------------------------------------------------
 log "== 编译 Mesa（panfrost 用户态 + GBM/EGL 后端）=="
 ( cr "cd /opt/rk-src/mesa-src && rm -rf build && meson setup build --prefix=/usr/local \
-    -Dgallium-drivers=panfrost,swrast \
+    -Dgallium-drivers=$GALLIUM \
     -Dvulkan-drivers= -Dllvm=disabled \
     -Dglx=dri -Dplatforms=x11,wayland \
     -Degl=enabled -Dgbm=enabled \
@@ -175,11 +250,30 @@ log "== 编译 Mesa（panfrost 用户态 + GBM/EGL 后端）=="
 
 # ---------------------------------------------------------------------------
 # 4. 产物断言（编译"成功"但驱动没出来 = 白干，当场拦下）
+#    Mesa 24.2+ 走 dril megadriver：dri/ 下只有一个 libdril_dri.so，各驱动名是它的
+#    符号链接（卡上那份就是 panthor_dri.so -> libdril_dri.so）；24.0.3/24.1.x 则是
+#    每驱动一个实体 .so。两种形态都用 -e 判存在，别用 -f（软链目标在 chroot 视角外
+#    也可能被判假），也别信文件 size。
 # ---------------------------------------------------------------------------
-[ -f "$R/usr/local/lib64/dri/panfrost_dri.so" ] || die "panfrost_dri.so 未产出（meson 配置未生效？）"
-[ -f "$R/usr/local/lib64/dri/swrast_dri.so" ]   || die "swrast_dri.so 未产出（软渲染兜底缺失）"
-info "panfrost_dri.so: $(du -h "$R/usr/local/lib64/dri/panfrost_dri.so" | cut -f1)"
-info "swrast_dri.so : $(du -h "$R/usr/local/lib64/dri/swrast_dri.so" | cut -f1)"
+DRI="$R/usr/local/lib64/dri"
+for _d in "${DRI_EXPECT[@]}"; do
+  [ -e "$DRI/${_d}_dri.so" ] || die "${_d}_dri.so 未产出（-Dgallium-drivers=$GALLIUM 没生效？）"
+  info "${_d}_dri.so: $(ls -l "$DRI/${_d}_dri.so" | sed "s|$R||")"
+done
+
+if [ "$PANTHOR_WANT" = 1 ]; then
+  [ -e "$DRI/panthor_dri.so" ] || die \
+    "panthor_dri.so 未产出：$MESA_TAG 没能开出 CSF 入口，RK3588 的 GPU 只剩 swrast（桌面纯软渲染）。查 src/gallium/targets/dril/meson.build 是否含 panthor_dri.so"
+  # 光有名字不够：megadriver 里必须真有 __driDriverGetExtensions_panthor 这个 loader 入口，
+  # 否则 DRM 驱动名 panthor 打开的 render 节点找不到用户态驱动（dmesg 正常但 glxinfo 软渲染）
+  _tgt=$(readlink -f "$DRI/panthor_dri.so" 2>/dev/null || echo "$DRI/panthor_dri.so")
+  _rel="${_tgt#"$R"}"
+  _sym=$(cr "readelf -W --dyn-syms $_rel 2>/dev/null | grep -c __driDriverGetExtensions_panthor || true")
+  _sym=${_sym//[!0-9]/}; _sym=${_sym:-0}
+  [ "${_sym:-0}" -ge 1 ] || die \
+    "panthor_dri.so 存在但里面没有 __driDriverGetExtensions_panthor 符号（$_rel）—— 这份 Mesa 的 panthor 入口没编进去"
+  info "panthor_dri.so: 入口符号 OK（$_rel，panthor loader x$_sym）"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. 运行环境预置

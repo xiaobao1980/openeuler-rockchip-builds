@@ -194,6 +194,115 @@ chk "conf fdt 路径指向实体 dtb (${FPATH:-无})"    "[ -n '$FPATH' ] && [ -
 chk "根兼容层 /Image 是实体文件"                  "[ -f '$MP/Image' ] && [ ! -L '$MP/Image' ]"
 chk "根兼容层 /dtb/rockchip/$DTB"                 "[ -f '$MP/dtb/rockchip/$DTB' ] && [ ! -L '$MP/dtb/rockchip/$DTB' ]"
 
+# --- dtb overlay / RK3588 Panthor -----------------------------------------
+# 3566/3568/3576 的 Bifrost 由 panfrost 原生支持，不需要 overlay；这一段只对
+# rk3588/rk3588s 有意义，其余板只在资产真带了 .dtbo 时做文件存在性检查。
+# 与 build-image.sh 的同名判据保持一致：gpu-panthor 段里要同时出现
+# status="okay" 与 mali-supply，才算 overlay 真落到了节点上（而不是只多了个文件）。
+panthor_applied() {
+  local seg
+  seg=$(dtc -I dtb -O dts "$1" 2>/dev/null | sed -n '/gpu-panthor@/,/^\t};/p')
+  case "$seg" in *'status = "okay"'*) ;; *) return 1 ;; esac
+  case "$seg" in *mali-supply*) ;; *) return 1 ;; esac
+}
+DTB_ACTIVE="${DTB_ACTIVE:-$DTB}"
+[ "$DTB_ACTIVE" = "$DTB" ] || \
+  chk "根兼容层 /dtb/rockchip/$DTB_ACTIVE"        "[ -f '$MP/dtb/rockchip/$DTB_ACTIVE' ] && [ ! -L '$MP/dtb/rockchip/$DTB_ACTIVE' ]"
+OVL_ON_IMG=$(find "$MP/boot/dtb/rockchip/overlay" -maxdepth 1 -name '*.dtbo' 2>/dev/null | wc -l | tr -d ' ')
+echo "-- dtb overlay（${OVL_ON_IMG:-0} 个 .dtbo）/ Panthor（状态 ${PANTHOR_STATE:-off}）"
+if [ "${OVL_ON_IMG:-0}" -gt 0 ]; then
+  chk "overlay 目录随镜像出厂"                    "[ -d '$MP/boot/dtb/rockchip/overlay' ]"
+  chk "根兼容层也有 overlay（U-Boot 剥 /boot 前缀后仍能找到）" \
+      "[ -d '$MP/dtb/rockchip/overlay' ] && [ \"\$(find '$MP/dtb/rockchip/overlay' -name '*.dtbo' | wc -l)\" = '$OVL_ON_IMG' ]"
+else
+  echo "  (跳过) 镜像里没有 .dtbo —— boot 资产是加 overlay 之前的旧版，重发资产即可带上"
+fi
+# conf 写了 fdtoverlays：路径必须落地成实体文件，否则 U-Boot 直接 File not found
+OVL_LINES=$(sed -nE 's/^[[:space:]]*fdtoverlays[[:space:]]+//p' "$CONF" 2>/dev/null)
+if [ -n "$OVL_LINES" ]; then
+  for o in $OVL_LINES; do
+    chk "fdtoverlays 指向的文件存在 ($o)"           "[ -f '$MP/${o#/}' ] && [ ! -L '$MP/${o#/}' ]"
+    chk "fdtoverlays 剥掉 /boot 后也存在 (/${o#/boot/})" "[ -f '$MP/${o#/boot/}' ]"
+  done
+  echo "  注意：fdtoverlays 只有 U-Boot ≥ 2022.01 才认；vendor U-Boot 2017.09 会静默"
+  echo "        忽略这一行 —— 上板后务必看 dmesg | grep -i panthor 是否真绑上了驱动"
+fi
+if [ "$DTB_ACTIVE" != "$DTB" ] && [ -f "$MP/boot/dtb/rockchip/$DTB_ACTIVE" ]; then
+  if command -v dtc >/dev/null 2>&1; then
+    if panthor_applied "$MP/boot/dtb/rockchip/$DTB_ACTIVE"; then
+      ok "预叠 dtb 生效：gpu-panthor 已 okay 且带 mali-supply"
+    else
+      bad "预叠 dtb 里 gpu-panthor 未启用（overlay 没落上？）"
+    fi
+    chk "预叠产物不是符号链接"                    "[ ! -L '$MP/boot/dtb/rockchip/$DTB_ACTIVE' ]"
+  else
+    echo "  (跳过) 校验机上没有 dtc，无法反编译预叠 dtb 验证节点状态"
+  fi
+fi
+# 3566/3568/3576/3562 的 Mali-G52/G31/G57 属 Bifrost、3528 是 Mali-450：panfrost / lima
+# 原生绑 dtb 里的 gpu@ 节点，既不需要 overlay 也不需要固件。它们唯一的失败模式是节点被
+# 写成 disabled（改了 dts / 用了别的 overlay），那样 /dev/dri 只剩显示卡且没有任何报错。
+# 只看顶层 gpu@ 节点自身的 status：早先用 sed 的 /gpu@/,/^\t};/ 区间会把整棵子树算进去，
+# 子节点（gpu-power-model 一类）里一个 status="disabled" 就能把健康的板子判死 —— 实测
+# 卡上 233 个 rk3528/3566/3568/3576 dtb 全部误报，而逐个节点看它们其实都是 "okay"。
+gpu_disabled() { # $1=dtb；0=disabled 1=okay(含无 status 属性) 2=没有 gpu@ 节点
+  local v
+  v=$(dtc -I dtb -O dts "$1" 2>/dev/null | awk '
+    BEGIN{found=0; st=""}
+    /^\tgpu@[0-9a-f]+[ \t]*\{/   {found=1; inn=1; next}
+    inn && /^\t\};/               {inn=0; next}
+    inn && /^\t\tstatus[ \t]*=/   {st=$0; sub(/.*= *"/, "", st); sub(/".*/, "", st)}
+    END{ if (!found) print "NONE"; else print (st == "" ? "okay" : st) }')
+  case "$v" in disabled) return 0 ;; okay) return 1 ;; *) return 2 ;; esac
+}
+case "${FAMILY:-}" in
+  rk3566|rk3568|rk3576|rk3562|rk3528)
+    _drv=panfrost; [ "${FAMILY:-}" = rk3528 ] && _drv=lima   # 3528 是 Mali-450，不是 Bifrost
+    if command -v dtc >/dev/null 2>&1 && [ -f "$MP/boot/dtb/rockchip/$DTB_ACTIVE" ]; then
+      gpu_disabled "$MP/boot/dtb/rockchip/$DTB_ACTIVE"
+      case $? in
+        0) bad "$FAMILY 的 gpu@ 节点是 disabled —— $_drv 绑不上，检查 dtb/overlay" ;;
+        1) ok "$FAMILY GPU 节点可用（gpu@ 未 disabled，$_drv 原生接管）" ;;
+        2) echo "  (跳过) dtb 里没找到顶层 gpu@ 节点（非常规 dts？）" ;;
+      esac
+    else
+      echo "  (跳过) 校验机上没有 dtc 或 dtb 不在位，无法核对 gpu@ 状态"
+    fi ;;
+esac
+case "${FAMILY:-}" in
+  rk3588|rk3588s)
+    # 3588 系：dtb 里 gpu@ 是 arm,mali-valhall（okay，panfrost 不认 CSF）、同地址的
+    # gpu-panthor@ 是 disabled —— 构建必须把两者对调（除非显式 PANTHOR=0/off）
+    case "${PANTHOR:-auto}" in
+      0|off) ;;
+      *)
+        case "${PANTHOR_STATE:-off}" in
+          merged) ok "Panthor 已预叠进 ${DTB_ACTIVE}（新旧 U-Boot 一律生效）" ;;
+          fdtoverlays)
+            ok "Panthor 走 extlinux fdtoverlays —— 仅 U-Boot ≥ 2022.01 生效"
+            echo "        vendor U-Boot 2017.09 会静默忽略该行，板上请核对：dmesg | grep -i panthor" ;;
+          missing) bad "Panthor 未处理：boot 资产里没有 panthor overlay —— 重跑 publish-boot-assets.yml" ;;
+          *)       bad "Panthor 未处理（状态 ${PANTHOR_STATE:-off}）—— 板上 GPU 两个节点都会是 disabled" ;;
+        esac ;;
+    esac
+    # 第三层：CSF 固件。panthor.ko probe 时 request_firmware("arm/mali/arch10.8/
+    # mali_csffw.bin")（在 cm3588-nas 上 modinfo -F firmware 实测）；缺它 dmesg 只有
+    # 一行 Direct firmware load failed，设备树与模块都对也不会有 render 节点。
+    if [ -n "$(find "$MP/lib/modules" -name 'panthor.ko*' -print -quit 2>/dev/null)" ]; then
+      _n=0
+      for _d in "$MP/usr/lib/firmware/arm/mali" "$MP/lib/firmware/arm/mali"; do
+        [ -d "$_d" ] || continue
+        _n=$(find "$_d" -name 'mali_csffw.bin' 2>/dev/null | wc -l | tr -d ' ')
+        [ "${_n:-0}" -gt 0 ] && break
+      done
+      if [ "${_n:-0}" -gt 0 ]; then
+        ok "Arm Mali CSF 固件随镜像出厂（$_n 个 mali_csffw.bin）"
+      else
+        bad "镜像里没有 arm/mali/*/mali_csffw.bin —— panthor 加载必失败（重跑 publish-boot-assets.yml 让资产带上固件）"
+      fi
+    fi ;;
+esac
+
 echo "-- 挂载表"
 chk "fstab 根挂载用 UUID=$ROOT_UUID"     "grep -qE '^UUID=$ROOT_UUID[[:space:]]+/[[:space:]]' '$MP/etc/fstab'"
 chk "fstab 无 /boot/efi 残留"           "! grep -q '/boot/efi' '$MP/etc/fstab'"
@@ -258,15 +367,61 @@ fi
 # 任何一环（编译失败被忽略 / 环境变量没预置）都会让 GL 静默掉回软渲染，必须静态拦下。
 case ",${INTEGRATE:-none}," in
   *",mesa,"*)
-    echo "-- GPU 用户态（Mesa panfrost + GBM/EGL）"
-    chk "panfrost 用户态驱动已烘焙 (panfrost_dri.so)" "[ -f '$MP/usr/local/lib64/dri/panfrost_dri.so' ]"
-    chk "swrast 软渲染兜底已烘焙 (swrast_dri.so)"     "[ -f '$MP/usr/local/lib64/dri/swrast_dri.so' ]"
+    echo "-- GPU 用户态（Mesa panfrost/panthor/lima + GBM/EGL）"
+    # 驱动名跟 GPU 架构走，别写死 panfrost：3528 的 Mali-450 由 lima 服务
+    # （compatible 实测自卡上 dtb：arm,mali-450；vendor 内核带 lima.ko）
+    _gd=panfrost; [ "${FAMILY:-}" = rk3528 ] && _gd=lima
+    # -e 而不是 -f：Mesa 24.2+ 是 dril megadriver，驱动名是指向 libdril_dri.so 的符号链接
+    chk "$_gd 用户态驱动已烘焙 (${_gd}_dri.so)" "[ -e '$MP/usr/local/lib64/dri/${_gd}_dri.so' ]"
+    chk "swrast 软渲染兜底已烘焙 (swrast_dri.so)"     "[ -e '$MP/usr/local/lib64/dri/swrast_dri.so' ]"
     chk "Mesa 运行库入 ld 搜索路径"                   "[ -f '$MP/etc/ld.so.conf.d/000-mesa-local.conf' ]"
     chk "LIBGL_DRIVERS_PATH 已预置 (/etc/environment)" "grep -qs 'LIBGL_DRIVERS_PATH=' '$MP/etc/environment'"
     chk "LIBGL_DRIVERS_PATH 已预置 (profile.d)"       "grep -qs 'LIBGL_DRIVERS_PATH=' '$MP/etc/profile.d/mesa-panfrost.sh'"
-    chk "panfrost 内核模块随 vendor 内核"             "find '$MP/lib/modules' -name 'panfrost.ko*' | grep -q ."
+    # 不用 `find | grep -q`：pipefail 下 grep 提前退出会让 find 收 SIGPIPE(141) 假失败
+    chk "$_gd 内核模块随 vendor 内核"                  "[ -n \"\$(find '$MP/lib/modules' -name '${_gd}.ko*' -print -quit 2>/dev/null)\" ]"
+    # rk3588 系走 panthor 时 GPU 由 panthor 绑定，panfrost 只服务显示以外的路径
+    if [ -n "$(find "$MP/lib/modules" -name 'panthor.ko*' -print -quit 2>/dev/null)" ]; then
+      chk "panthor 内核模块随 vendor 内核"            "[ -n \"\$(find '$MP/lib/modules' -name 'panthor.ko*' -print -quit 2>/dev/null)\" ]"
+    fi
+    # --- Mesa 版本门（四层链路的最后一层）------------------------------------
+    # 设备树/内核模块/CSF 固件都对，但 Mesa < 24.1 时 pan_csf.c 根本不存在，
+    # panthor_dri.so 就装不出来 → RK3588 桌面仍然纯软渲染。离线挂载跑不了 glxinfo，
+    # 所以只静态断言产物名 + 从 libgallium 文件名读版本。
+    case "$FAMILY" in
+      rk3588|rk3588s)
+        chk "panthor 用户态驱动已烘焙 (panthor_dri.so)" "[ -e '$MP/usr/local/lib64/dri/panthor_dri.so' ]"
+        _mv=$(ls "$MP"/usr/local/lib64/libgallium-*.so* 2>/dev/null \
+              | sed -n 's|.*libgallium-\([0-9][0-9]*\.[0-9][0-9.]*\).*|\1|p' | sed 's|\.*$||' | awk 'NR==1')
+        case "$_mv" in
+          [0-9]*.[0-9]*)
+            _maj=${_mv%%.*}; _min=${_mv#*.}; _min=${_min%%.*}
+            if [ "$_maj" -gt 24 ] || { [ "$_maj" -eq 24 ] && [ "$_min" -ge 1 ]; }; then
+              ok "Mesa $_mv >= 24.1（带 panthor/CSF 前端）"
+            else
+              bad "Mesa $_mv < 24.1 —— 该版本没有 pan_csf.c，RK3588 只有 swrast；integrate-mesa.sh 需按 FAMILY=rk3588 取 mesa-25.0.7"
+            fi
+            ;;
+          *) echo "  (跳过) 未从 libgallium 文件名读出版本（unversioned libgallium？）—— 靠上面的 panthor_dri.so 判定" ;;
+        esac
+        ;;
+      *) [ -e "$MP/usr/local/lib64/dri/panthor_dri.so" ] && echo "  (提示) $FAMILY 是 Bifrost，panthor_dri.so 多余但无害" ;;
+    esac
     ;;
 esac
+
+# --- dnf 软件源 -------------------------------------------------------------
+# 防回归：镜像自带 repo 指向 license.coscl.org.cn 一类主机，板子连不上 → 装不了包
+# （Release #23 修 lightdm 就卡在这一步）。构建传 CN_REPO=0 时属合法跳过，故不判死。
+echo "-- dnf 软件源"
+if grep -qs '^baseurl=' "$MP/etc/yum.repos.d/openEuler-cn.repo" 2>/dev/null; then
+  SRCHOST=$(grep -m1 -oE 'https://[^/]+' "$MP/etc/yum.repos.d/openEuler-cn.repo" | sed 's#https://##')
+  chk "国内源已烘焙 ($SRCHOST)"               "grep -qs '^baseurl=' '$MP/etc/yum.repos.d/openEuler-cn.repo'"
+  chk "源含 EPOL（lightdm 只在这个仓）"        "grep -qs '^\\[EPOL\\]' '$MP/etc/yum.repos.d/openEuler-cn.repo'"
+  chk "死源已禁用（启用中的 .repo 只剩一个）"    "[ \"\$(ls '$MP'/etc/yum.repos.d/*.repo 2>/dev/null | wc -l)\" = 1 ]"
+  chk "板上可自助重选源 (/usr/local/bin)"      "[ -x '$MP/usr/local/bin/switch-cn-repo.sh' ]"
+else
+  echo "  (跳过) 未烘焙国内源 —— CN_REPO=0 构建；板上需自己跑 switch-cn-repo.sh"
+fi
 
 umount "$MP"
 echo

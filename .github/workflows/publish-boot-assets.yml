@@ -164,16 +164,31 @@ jobs:
           # 不用 | head —— pipefail 下 SIGPIPE 会让整个步骤静默失败。
           KVER_REAL=$(tar --zstd -xOf "$TAR" MANIFEST.txt | sed -n 's/^kernel=//p')
           [ -n "$KVER_REAL" ] || KVER_REAL="$KVER"
-          echo "tag=$TAG  kver=$KVER  real=$KVER_REAL"
+          # overlay 数量决定下游 rk3588 能不能开 panthor：0 说明这张镜像里没取到 .dtbo
+          OVL=$(tar --zstd -xOf "$TAR" MANIFEST.txt | sed -n 's/^overlays=//p')
+          [ -n "$OVL" ] || OVL=0
+          # CSF 固件（arm/mali/*/mali_csffw.bin）：panthor.ko probe 时 request_firmware 就找它。
+          # 它既不在 /boot 也不在 /lib/modules，是四层链路里最容易被漏的一环；0 → 下游叠完
+          # overlay GPU 节点照样不出现，只剩 dmesg 一行 Direct firmware load failed
+          CSFW=$(tar --zstd -xOf "$TAR" MANIFEST.txt | sed -n 's/^csf_fw=//p')
+          [ -n "$CSFW" ] || CSFW=0
+          echo "tag=$TAG  kver=$KVER  real=$KVER_REAL  overlays=$OVL  csf_fw=$CSFW"
           NOTES="板卡 \`${BOARD}\`（${{ steps.cfg.outputs.model }}）的已验证 boot 资产。
 
           - SoC：\`$(. /tmp/board.conf && echo "$FAMILY")\`
           - 内核：\`${KVER_REAL}\`
           - DTB：\`${{ steps.cfg.outputs.dtb }}\`
+          - DTB overlay：${OVL} 个 \`.dtbo\`
+          - GPU 固件：${CSFW} 个 \`arm/mali/**/*.bin\`（RK3588 的 panthor 需要；panfrost 家族不需要）
           - 来源：${{ inputs.image_url || inputs.armbian_repo }}
 
           内容：前 16 MiB bootloader 区（idbloader + u-boot.itb + GPT）、\`/boot/Image\`、
-          \`/boot/dtb/rockchip/*.dtb\`、\`/lib/modules/${KVER_REAL}\`、原 \`extlinux.conf\`。
+          \`/boot/dtb/rockchip/*.dtb\`、\`/boot/dtb/rockchip/overlay/*.dtbo\`、
+          \`/lib/modules/${KVER_REAL}\`、\`/lib/firmware/arm/mali/**\`、原 \`extlinux.conf\`。
+          RK3588 的 panthor 链路依赖 overlay 目录：\`overlays=0\` 时下游只能退到 extlinux 的
+          \`fdtoverlays\`，vendor U-Boot 2017.09 不认这个关键字，\`gpu-panthor@\` 会一直保持 disabled。
+          \`csf_fw=0\` 时 GPU 节点即使 enabled，panthor 也会因缺 \`mali_csffw.bin\` 绑不上。
+          两者为 0 的旧资产需重跑本 workflow（老资产没有这两层）。
           消费方式：build-openeuler.yml 的 board 输入填 \`${BOARD}\` 即可。"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$TAR" "$TAR.sha256" --repo "$GITHUB_REPOSITORY" --clobber
@@ -181,4 +196,5 @@ jobs:
             gh release create "$TAG" "$TAR" "$TAR.sha256" --repo "$GITHUB_REPOSITORY" \
               --title "boot assets ${BOARD} ${KVER}" --notes "$NOTES"
           fi
-          echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_STEP_SUMMARY"
+          { echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}";
+            echo "内核：${KVER_REAL} / overlay .dtbo：${OVL} 个 / CSF 固件 .bin：${CSFW} 个"; } >> "$GITHUB_STEP_SUMMARY"

@@ -24,6 +24,19 @@
 #                 INTEGRATE=media,mesa 烘焙无桌面 KMS 直控播放器 + panfrost）
 #               media 走 integrate-desktop.sh --media-only=1，与桌面共用同一份
 #               rkmpp/ffmpeg(Pitch 补丁)/mpv 源码与补丁，但不装桌面/显示管理器。
+#   PANTHOR=auto|merged|overlay|0  仅对 rk3588/rk3588s 生效：把 GPU 节点切到开源 panthor 驱动。
+#               auto（默认）= boot 资产里有 rockchip-rk3588-panthor-gpu.dtbo 且内核带
+#               panthor 驱动时，构建期用 fdtoverlay 预叠成新 dtb 并让 extlinux 指向它；
+#               叠不动才退回写 extlinux 的 fdtoverlays 行。
+#               merged（等同旧值 1）= 必须预叠成功，否则构建直接失败；
+#               overlay = 只写 fdtoverlays 行、不改 fdt（要求板上 U-Boot ≥ 2022.01）；
+#               0 = 完全不动设备树。
+#               3566/3568/3576/3562 是 Bifrost（gpu@ = arm,mali-bifrost，出厂即 okay），
+#               3528 是 Mali-450（arm,mali-450，okay，用户态走 lima）：panfrost/lima 原生
+#               接管，本开关对它们无操作。
+#               实测卡上 dtb（rk3588-friendlyelec-cm3588-nas）：gpu@fb000000 是
+#               arm,mali-valhall 且 okay，gpu-panthor@fb000000 是 disabled —— 同一地址两个
+#               节点，rockchip-rk3588-panthor-gpu.dtbo 干的就是把前者 disabled、后者 okay。
 #   IOT_STACK / IOT_MQTT_USER / IOT_MQTT_PASS / IOT_COORD / IOT_ADAPTER 等
 #               见 scripts/integrate-iot.sh 的选项说明
 # ============================================================================
@@ -62,9 +75,14 @@ CMA="${CMA_OVERRIDE:-$CMA}"
 SELINUX="${SELINUX_MODE:-$SELINUX}"
 OE_VERSION="${OE_VER:-$OE_VERSION}"
 INTEGRATE="${INTEGRATE:-none}"
+# CN_REPO=1：构建期把 rootfs 的 dnf 源换成国内镜像，并且这份源随镜像出厂。
+# chroot 里的 dnf 用的就是 rootfs 自带 repo（指向 license.coscl.org.cn 等），
+# 换源同时解决「构建慢」和「烧完的板子 dnf 连不上」两件事。置 0 保持官方源。
+case "${CN_REPO:-1}" in 1|true|yes|on|TRUE) CN_REPO=1 ;; *) CN_REPO=0 ;; esac
 
 log()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
+warn() { printf '    \033[1;33mWARN: %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
 [ "$(uname -m)" = aarch64 ] || die "必须 aarch64（depmod 要原生跑）。当前 $(uname -m)。"
@@ -136,6 +154,8 @@ BSZ=$(stat -c %s "$BA/bootloader-16M.bin")
 info "Image     : $(du -h "$BA/boot/Image" | cut -f1)"
 info "modules   : $(du -sh "$BA/lib/modules/$KERNEL_VER" | cut -f1)"
 info "bootloader: $(du -h "$BA/bootloader-16M.bin" | cut -f1)"
+_ov=$(find "$BA/boot/dtb/rockchip/overlay" -maxdepth 1 -name '*.dtbo' 2>/dev/null | wc -l | tr -d ' ')
+info "dtb overlay: ${_ov:-0} 个 .dtbo$([ "${_ov:-0}" -gt 0 ] || echo '（旧资产没打 overlay 目录，RK3588 panthor 需重发资产）')"
 
 # bootloader 区自带 GPT，分区 1 的起始 LBA 就在里面（GPT 项偏移 1056 = LBA2*512 + 32）。
 # 以实测为准：不同板厂给的镜像不保证都是 32768，配置里那个只是兜底。
@@ -221,6 +241,33 @@ ISZ=$(stat -c %s "$R/boot/Image" 2>/dev/null || echo 0)
 cp -a "$BA/boot/dtb/rockchip/$DTB" "$R/boot/dtb/rockchip/$DTB"
 cp -a "$BA/lib/modules/$KERNEL_VER" "$R/lib/modules/"
 info "已装 /boot/Image、/boot/dtb/rockchip/$DTB、/lib/modules/$KERNEL_VER"
+# dtb overlay 一并带上：RK3588 的 panthor 切换靠 rockchip-rk3588-panthor-gpu.dtbo，
+# 其余 .dtbo（屏线/摄像头/sata）留着让板主能自己叠，不必重烧镜像。
+OVL_DIR="$R/boot/dtb/rockchip/overlay"
+if [ -d "$BA/boot/dtb/rockchip/overlay" ]; then
+  mkdir -p "$OVL_DIR"
+  cp -a "$BA"/boot/dtb/rockchip/overlay/*.dtbo "$OVL_DIR/" 2>/dev/null || true
+  # 兼容层同样给一份（U-Boot 会把 /boot 前缀剥掉，见下方 ln -f 的说明）
+  mkdir -p "$R/dtb/rockchip/overlay"
+  cp -a "$BA"/boot/dtb/rockchip/overlay/*.dtbo "$R/dtb/rockchip/overlay/" 2>/dev/null || true
+  info "dtb overlay: $(find "$OVL_DIR" -name '*.dtbo' 2>/dev/null | wc -l | tr -d ' ') 个 .dtbo"
+fi
+
+# --- GPU 固件：panthor 链路里唯一既不在 /boot 也不在 /lib/modules 的一环 -------
+# panthor.ko probe 时要 request_firmware("arm/mali/arch10.8/mali_csffw.bin")
+# （modinfo -F firmware 实测）。openEuler 根文件系统自带的 linux-firmware 不一定有
+# Arm 那份，缺了就只有 dmesg 里一行 Direct firmware load failed —— 设备树叠得再对
+# GPU 也不会有节点。资产（来自 Armbian 卡）里有就补，rootfs 已有同名文件则不覆盖。
+if [ -d "$BA/lib/firmware" ]; then
+  _fwadd=0
+  while read -r f; do
+    [ -n "$f" ] || continue
+    t="$R/usr/lib/firmware/$f"
+    [ -f "$t" ] && continue
+    mkdir -p "$(dirname "$t")" && cp -a "$BA/lib/firmware/$f" "$t" && _fwadd=$((_fwadd + 1))
+  done < <(cd "$BA/lib/firmware" && find . -type f | sed 's|^\./||')
+  info "GPU 固件: 补入 $_fwadd 个文件（资产共 $(find "$BA/lib/firmware" -type f | wc -l | tr -d ' ') 个）"
+fi
 
 # ---------------------------------------------------------------------------
 # 4. extlinux.conf —— cmdline 优先继承板上原文件，路径一律按本镜像布局重写
@@ -241,10 +288,150 @@ log "生成 extlinux.conf"
 SRC_CONF="$BA/boot/extlinux/extlinux.conf"
 KL="  kernel /boot/Image"
 FL="  fdt /boot/dtb/rockchip/$DTB"
+FD=""                      # extlinux 的 fdtoverlays 行（只在没法预叠时才写）
+
+# --- RK3588 Panthor：GPU 节点切换 ------------------------------------------
+# 3566/3568/3576（Mali-G52 MC3 那代 Bifrost）由 panfrost 驱动原生认，dtb 里
+# &gpu 已经 okay，下面整段对它们不触发。
+# 3588/3588s 是 Valhall(CSF) 的 Mali-G610：rk3588s.dtsi 里两个节点
+#   gpu@fb000000          compatible="arm,mali-valhall"（panthor 不认）
+#   gpu-panthor@fb000000  compatible="rockchip,rk3588-mali","arm,mali-valhall-csf"
+# **默认全是 status="disabled"**（2026-12-01 在 cm3588-nas 卡的
+# rk3588-friendlyelec-cm3588-nas.dtb 上反编译实测），不叠 overlay 就一个 GPU
+# 驱动都绑不上，/dev/dri 只有显示卡。Armbian linux-rockchip 的
+# rockchip-rk3588-panthor-gpu.dtbo 正是这次切换：关掉 &gpu、打开 &gpu_panthor
+# 并补 mali-supply=<&vdd_gpu_s0>。上游镜像自己就在用 —— 同一张卡的
+# /boot/armbianEnv.txt 里写着 overlay_prefix=rk3588 rockchip-rk3588、
+# overlays=panthor-gpu，由 Armbian 的 boot.scr 在 fdt 载入后 fdt apply；
+# 我们走 extlinux(sysboot) 不经过 boot.scr，所以必须自己把 overlay 落进去。
+#
+# 为什么在构建期用 fdtoverlay 预叠成 *-panthor.dtb，而不是只写 extlinux 的
+# fdtoverlays：该关键字 U-Boot 到 v2022.01 才有（commit 69076dff2284，
+# "cmd: pxe: add support for FDT overlays"；实测 v2021.10 的 cmd/pxe.c 里搜不到，
+# v2022.01 的 boot/pxe_utils.c 首次出现），而本仓库实测能启动的 boot 资产带的是
+# vendor U-Boot 2017.09_armbian —— 它把未知关键字**静默忽略**，于是变成
+# 「conf 里明明写了、dmesg 里就是没有 panthor」这种最难自查的哑坑。预叠后的 dtb
+# 对新旧 U-Boot 一律生效；overlay 原件仍随镜像出厂，将来换 mainline U-Boot 想走
+# fdtoverlays 也不用重烧。两条路都依赖 base dtb 的 /__symbols__（Armbian
+# linux-rockchip 的 scripts/Makefile.lib 无条件 `DTC_FLAGS += -@`，实测有）。
+# 判据一律避开 `... | grep -q`：pipefail 下 grep 提前退出会让上游 dtc/find 收到
+# SIGPIPE（141），整条判据被当成假失败 —— 真件测试就是这么把 __symbols__ 误判没的。
+panthor_applied() { # $1=dtb；判 overlay 是否真落到 gpu-panthor 节点上
+  local seg
+  seg=$(dtc -I dtb -O dts "$1" 2>/dev/null | sed -n '/gpu-panthor@/,/^\t};/p')
+  case "$seg" in *'status = "okay"'*) ;; *) return 1 ;; esac
+  case "$seg" in *mali-supply*) ;; *) return 1 ;; esac
+}
+# CSF 固件只报警、不参与「叠不叠」的决策：叠了以后 panthor 绑不绑得上取决于运行时
+# 有没有 mali_csffw.bin，缺固件时反而该保留 overlay（板主补上固件就能直接用）；
+# 真正拦下镜像交给 verify-image.sh。需求以镜像里那份 panthor.ko 自己声明的为准
+# （modinfo -F firmware）；没有 modinfo 就退回按 arm/mali/*/mali_csffw.bin 通配判断。
+csf_fw_check() {
+  local _ko _need _miss _f
+  _ko=$(find "$R/lib/modules/$KERNEL_VER" -name 'panthor.ko*' 2>/dev/null | awk 'NR==1')
+  _need=""
+  [ -n "${_ko:-}" ] && command -v modinfo >/dev/null 2>&1 && \
+    _need=$(modinfo -F firmware "$_ko" 2>/dev/null | tr -d ' \r')
+  [ -n "$_need" ] || _need=$(find "$R/usr/lib/firmware/arm/mali" -name 'mali_csffw.bin' 2>/dev/null | sed "s|$R/usr/lib/firmware/||" | tr -d ' \r')
+  _miss=""
+  for _f in $_need; do
+    [ -f "$R/usr/lib/firmware/$_f" ] || _miss="$_miss $_f"
+  done
+  if [ -n "$_miss" ]; then
+    PANTHOR_FW="missing"
+    warn "缺 Arm Mali CSF 固件：${_miss# }（资产里没有 arm/mali 那份；重跑 publish-boot-assets.yml 才会带上）—— overlay 叠了 panthor 也绑不上，verify 阶段会拦"
+  elif [ -z "$_need" ]; then
+    PANTHOR_FW="unknown"
+    warn "无法确定 panthor 要哪个固件（既没 modinfo，镜像里也没有 arm/mali/*/mali_csffw.bin）"
+  else
+    PANTHOR_FW="ok"
+    info "CSF 固件齐：$(printf '%s ' $_need)"
+  fi
+}
+PANTHOR="${PANTHOR:-auto}"          # auto=能叠就叠 / merged(=1)=必须预叠 / overlay=只写
+                                    # extlinux 的 fdtoverlays 行 / 0=完全不动设备树
+PANTHOR_STATE="off"
+PANTHOR_FW="n/a"            # CSF 固件：ok / missing / unknown / n/a（未处理或非 3588）
+DTB_ACTIVE="$DTB"
+case "$FAMILY" in rk3588|rk3588s) PANTHOR_APPLY=1 ;; *) PANTHOR_APPLY=0 ;; esac
+OVL_PANTHOR="${OVL_DIR:-$R/boot/dtb/rockchip/overlay}/rockchip-rk3588-panthor-gpu.dtbo"
+if [ "$PANTHOR_APPLY" = "1" ] && [ "$PANTHOR" = "overlay" ]; then
+  # 只做最小改动：往 extlinux 写 fdtoverlays，不动 fdt 指向的 dtb。
+  # 代价是这条路径只有 U-Boot ≥ 2022.01 会执行；板上跑的 vendor 2017.09
+  # 不认识这个关键字，会静默跳过 → gpu-panthor@ 保持 disabled，GPU 仍是那个
+  # panfrost 不认的 arm,mali-valhall 节点。
+  FD="  fdtoverlays /boot/dtb/rockchip/overlay/rockchip-rk3588-panthor-gpu.dtbo"
+  if [ -f "$OVL_PANTHOR" ]; then
+    PANTHOR_STATE="fdtoverlays"
+    warn "PANTHOR=overlay：只写 fdtoverlays，未预叠 —— U-Boot < 2022.01 时 GPU 不会绑上"
+    csf_fw_check
+  else
+    FD=""; PANTHOR_STATE="missing"
+    warn "PANTHOR=overlay 但镜像里没有 rockchip-rk3588-panthor-gpu.dtbo，fdtoverlays 无处可叠"
+  fi
+elif [ "$PANTHOR_APPLY" = "1" ] && [ "$PANTHOR" != "0" ]; then
+  why=""
+  [ -f "$OVL_PANTHOR" ] || why="boot 资产里没有 rockchip-rk3588-panthor-gpu.dtbo（overlay 目录是后加的，重跑 publish-boot-assets.yml 才会带上）"
+  if [ -z "$why" ]; then
+    # 命令替换取全量，不靠 grep 提前退出
+    _pnk=$(find "$R/lib/modules/$KERNEL_VER" -name 'panthor.ko*' 2>/dev/null)
+    if [ -z "$_pnk" ] && ! grep -qs 'panthor' "$R/lib/modules/$KERNEL_VER/modules.builtin"; then
+      why="内核 $KERNEL_VER 里没有 panthor 驱动 —— 叠上只会两个 GPU 节点都不绑"
+    fi
+  fi
+  if [ -z "$why" ] && { ! command -v fdtoverlay >/dev/null 2>&1 || ! command -v dtc >/dev/null 2>&1; }; then
+    why="构建机缺 device-tree-compiler（fdtoverlay/dtc）"
+  fi
+  if [ -z "$why" ]; then
+    csf_fw_check
+  fi
+  if [ -z "$why" ]; then
+    # grep -c 会读到底，不会像 grep -q 那样提前退出把 dtc 打成 SIGPIPE
+    _sym=$(dtc -I dtb -O dts "$R/boot/dtb/rockchip/$DTB" 2>/dev/null | grep -c '__symbols__')
+    if [ "${_sym:-0}" = "0" ]; then
+      why="base dtb 里没有 /__symbols__（不是用 DTC_FLAGS=-@ 编的，overlay 解析不了标签）"
+    fi
+  fi
+  if [ -z "$why" ]; then
+    MDTB="${DTB%.dtb}-panthor.dtb"
+    # dtc 1.7 的 fdtoverlay 是 `-o 输出 -i base 覆盖层...`，base 必须走 -i：
+    # 写成位置参数会 "Error: missing input file"（内核自己的 cmd_fdtoverlay 也用 -i）
+    if fdtoverlay -o "$R/boot/dtb/rockchip/$MDTB" -i "$R/boot/dtb/rockchip/$DTB" "$OVL_PANTHOR" >/dev/null 2>&1 \
+       && [ -s "$R/boot/dtb/rockchip/$MDTB" ] && panthor_applied "$R/boot/dtb/rockchip/$MDTB"; then
+      FL="  fdt /boot/dtb/rockchip/$MDTB"
+      DTB_ACTIVE="$MDTB"
+      PANTHOR_STATE="merged"
+      info "Panthor overlay 已预叠进 $MDTB（旧 vendor U-Boot 不认 fdtoverlays 也照样生效）"
+    else
+      rm -f "$R/boot/dtb/rockchip/$MDTB"
+      why="fdtoverlay 执行失败或叠完 gpu-panthor 仍未 okay+mali-supply"
+    fi
+  fi
+  if [ -n "$why" ]; then
+    # 退到 extlinux fdtoverlays：至少给 mainline U-Boot（≥2022.01）留一条能生效的路
+    FD="  fdtoverlays /boot/dtb/rockchip/overlay/rockchip-rk3588-panthor-gpu.dtbo"
+    PANTHOR_STATE="fdtoverlays"
+    if [ -f "$OVL_PANTHOR" ]; then
+      warn "Panthor 未预叠：$why —— 改写 extlinux fdtoverlays（仅 U-Boot ≥ 2022.01 生效，vendor 2017.09 会静默忽略）"
+    else
+      FD=""; PANTHOR_STATE="missing"
+      warn "Panthor 跳过：$why（镜像里没有 overlay 原件，fdtoverlays 写了也没文件可读）"
+    fi
+    # PANTHOR=1/merged 是硬要求：不许悄悄退化成 fdtoverlays/missing，构建直接停
+    case "$PANTHOR" in 1|merged) die "PANTHOR=$PANTHOR 要求构建期预叠 panthor overlay 成功，但：$why" ;; esac
+  fi
+elif [ "$PANTHOR_APPLY" = "1" ]; then
+  info "PANTHOR=0：保持 $FAMILY 的 GPU 设备树原状（&gpu / &gpu_panthor 均按镜像 dtb 默认值）"
+  PANTHOR_STATE="off"
+fi
 if [ -f "$SRC_CONF" ]; then
   AP=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$SRC_CONF" | sed -E 's/^[[:space:]]*append[[:space:]]+//' || true)
-  [ -n "$AP" ] || AP="root=PARTUUID=$ROOT_PARTUUID rootwait rw rootfstype=ext4 console=$CONSOLE"
-  info "继承板上原始 cmdline：$AP"
+  if [ -n "$AP" ]; then
+    info "继承板上原始 cmdline：$AP"
+  else
+    AP="root=PARTUUID=$ROOT_PARTUUID rootwait rw rootfstype=ext4 console=$CONSOLE"
+    warn "资产里的 extlinux.conf 读不到 append 行，改用内置 cmdline（root= 会强制对齐 PARTUUID）"
+  fi
 else
   AP="root=PARTUUID=$ROOT_PARTUUID rootwait rw rootfstype=ext4 console=$CONSOLE"
   info "板上无 extlinux.conf，使用内置 cmdline（kernel/fdt/root 全部按本镜像重写）"
@@ -258,9 +445,12 @@ case " $AP " in *cgroup_enable=*) ;; *) AP="$AP cgroup_enable=memory" ;; esac
 
 cat > "$R/boot/extlinux/extlinux.conf" <<EOF
 # 由 openeuler-rockchip-builds 生成 —— 手工修改会在下次构建被覆盖
+# GPU 设备树：$FAMILY panthor 状态 = $PANTHOR_STATE（merged=已预叠进 fdt 指向的 dtb；
+# fdtoverlays=交给 U-Boot 叠，需 U-Boot ≥ 2022.01；off/missing=未处理）
 label openEuler
 $KL
 $FL
+$FD
   append $AP
 EOF
 cat "$R/boot/extlinux/extlinux.conf"
@@ -271,7 +461,9 @@ cat "$R/boot/extlinux/extlinux.conf"
 ln -f "$R/boot/Image" "$R/Image"
 mkdir -p "$R/dtb/rockchip"
 ln -f "$R/boot/dtb/rockchip/$DTB" "$R/dtb/rockchip/$DTB"
-info "根兼容层：/Image、/dtb/rockchip/$DTB（硬链接，零额外占用）"
+# 预叠出来的 dtb 也要在分区根有一份，否则 fdt 路径被剥掉 /boot 后就是 File not found
+[ "$DTB_ACTIVE" = "$DTB" ] || ln -f "$R/boot/dtb/rockchip/$DTB_ACTIVE" "$R/dtb/rockchip/$DTB_ACTIVE"
+info "根兼容层：/Image、/dtb/rockchip/$DTB_ACTIVE（硬链接，零额外占用）"
 # 不要 initrd：MMC/SDHCI/EXT4 全 =y，rootfs 自带的内核 initramfs 与 6.1.172 无关
 rm -f "$R/boot/initrd"* "$R/boot/uInitrd"* 2>/dev/null || true
 
@@ -538,6 +730,25 @@ umount_chroot() {
   umount "$R/sys"    2>/dev/null || umount -l "$R/sys"    2>/dev/null || true
 }
 
+# ---------------------------------------------------------------------------
+# 6b. 换国内 dnf 源（CN_REPO=1）—— 必须在任何 chroot dnf 之前跑
+#     站点靠实测 repomd.xml 选优；--soft 表示全部不可达时保持原样，
+#     绝不允许因为「换了个更慢/不通的源」把本来能过的构建弄挂。
+# ---------------------------------------------------------------------------
+if [ "$CN_REPO" = "1" ]; then
+  log "换国内 dnf 源（构建期与出厂镜像共用）"
+  if [ -f "$HERE/switch-cn-repo.sh" ]; then
+    bash "$HERE/switch-cn-repo.sh" "$R" --soft || warn "换源脚本非零退出，沿用镜像自带源"
+    grep -qs '^baseurl=' "$R/etc/yum.repos.d/openEuler-cn.repo" \
+      || warn "rootfs 里没生成 openEuler-cn.repo —— 板子出厂后 dnf 可能连不上"
+    # 顺手把脚本装进镜像：选的站点哪天挂了，板上 `switch-cn-repo.sh` 一条命令重选
+    install -m 755 "$HERE/switch-cn-repo.sh" "$R/usr/local/bin/switch-cn-repo.sh" 2>/dev/null \
+      || warn "switch-cn-repo.sh 未能装进镜像"
+  else
+    warn "找不到 scripts/switch-cn-repo.sh，沿用镜像自带源"
+  fi
+fi
+
 # INTEGRATE 支持逗号分隔组合：none | iot | desktop | mesa | media（例：iot,desktop 同时烘焙）
 # media = 无桌面媒体栈（ffmpeg-rockchip 9.1 + pitch 补丁 + mpv + mpv-auto KMS 直控）
 # 每个分支独立 mount/umount chroot（mount_chroot 幂等，重复挂载安全）
@@ -592,10 +803,12 @@ for _INT in "${_INTS[@]}"; do
       info "集成后 rootfs: $(du -sh "$R" | cut -f1)"
       ;;
     mesa)
-      log "集成安装：mesa（panfrost 用户态 + GBM/EGL 后端）"
+      log "集成安装：mesa（panfrost/panthor 用户态 + GBM/EGL 后端）"
       [ -f "$HERE/integrate-mesa.sh" ] || die "找不到 scripts/integrate-mesa.sh"
       mount_chroot
-      bash "$HERE/integrate-mesa.sh" "$R" || die "集成安装(mesa)失败"
+      # FAMILY 决定 Mesa 版本门：rk3588* 要 >= 24.1 才有 panthor（CSF）入口，
+      # 其余 Bifrost 家族沿用板端实测过的 24.0.3（见 integrate-mesa.sh 头部取证）
+      FAMILY="$FAMILY" bash "$HERE/integrate-mesa.sh" "$R" || die "集成安装(mesa)失败"
       umount_chroot
       info "集成后 rootfs: $(du -sh "$R" | cut -f1)"
       ;;
@@ -780,6 +993,11 @@ RESOLVED="$WORK/board.resolved.conf"
   echo "FAMILY=$FAMILY"
   echo "KERNEL_VER=$KERNEL_VER"
   echo "DTB=$DTB"
+  # verify-image.sh 按这两个值分流断言：DTB_ACTIVE 是 extlinux 真正指向的 dtb
+  echo "DTB_ACTIVE=${DTB_ACTIVE:-$DTB}"
+  echo "PANTHOR=${PANTHOR:-auto}"
+  echo "PANTHOR_STATE=${PANTHOR_STATE:-off}"
+  echo "PANTHOR_FW=${PANTHOR_FW:-n/a}"
   echo "PART_START_LBA=$PART_START_LBA"
   echo "BOOTLOADER_BYTES=$BOOTLOADER_BYTES"
   echo "CONSOLE=$CONSOLE"
@@ -790,6 +1008,10 @@ RESOLVED="$WORK/board.resolved.conf"
   echo "CMA=$CMA"
   echo "SELINUX=$SELINUX"
   echo "INTEGRATE=$INTEGRATE"
+  # 实际烘焙进镜像的 Mesa 版本（integrate-mesa.sh 按 FAMILY 选 tag，可能被 MESA_TAG 覆盖）：
+  # 从 libgallium 实体文件名读，比回显环境变量可靠——那是真编译出来的东西
+  echo "MESA_VER=$(ls "$R"/usr/local/lib64/libgallium-*.so* 2>/dev/null | sed -n 's|.*libgallium-||p' | sed 's|\.so.*||' | awk 'NR==1')"
+  echo "CN_REPO=$CN_REPO"
   echo "TIMESYNC_BOOT=$TIMESYNC_BOOT"
   echo "IOT_STACK=${IOT_STACK:-}"
   echo "IOT_MQTT_PORT=${IOT_MQTT_PORT:-1883}"

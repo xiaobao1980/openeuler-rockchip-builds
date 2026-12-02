@@ -153,8 +153,61 @@ if [ ! -f "$B/boot/dtb/rockchip/$DTB" ] && [ -d "$SYSROOT/boot/dtb/rockchip" ]; 
   fi
 fi
 [ -f "$B/boot/dtb/rockchip/$DTB" ] || die "找不到 $DTB（$SYSROOT/boot/dtb/rockchip 里有：$(ls "$SYSROOT/boot/dtb/rockchip" 2>/dev/null | awk 'NR<=5' | tr '\n' ' ')）"
+
+# --- dtb overlay（RK3588 的 panthor 链路必须有它）--------------------------
+# 3588/3588s 的 Mali-G610 是 Valhall(CSF)：rk3588s.dtsi 里 gpu@fb000000
+# （compatible="arm,mali-bifrost"）和 gpu-panthor@fb000000（"arm,mali-valhall-csf"）
+# **默认都是 status="disabled"**，不打 overlay 就一个 GPU 驱动都绑不上。
+# Armbian linux-rockchip 用 rockchip-rk3588-panthor-gpu.dtbo 完成这次切换
+# （关掉 &gpu、打开 &gpu_panthor 并补 mali-supply=<&vdd_gpu_s0>）。
+# .dtbo 在镜像里的落点不唯一：vendor 内核 deb 装在
+# /usr/lib/linux-image-<kver>/rockchip/overlay/，mainline 分支走
+# /usr/lib/kernel-overlays-<branch>/dtb/rockchip/overlay/，Armbian 再拷到
+# /boot/dtb/rockchip/overlay/ —— 逐个探测，取第一个非空的，统一落到资产里。
+OVL_N=0; OVL_SRC=""
+for d in "$SYSROOT/boot/dtb/rockchip/overlay" \
+         "$SYSROOT/usr/lib/linux-image-$KERNEL_VER/rockchip/overlay" \
+         "$SYSROOT"/usr/lib/kernel-overlays-*/dtb/rockchip/overlay \
+         "$SYSROOT/boot/overlay/rockchip"; do
+  [ -d "$d" ] || continue
+  n=$(find "$d" -maxdepth 1 -name '*.dtbo' 2>/dev/null | wc -l | tr -d ' ')
+  [ "$n" -gt 0 ] || continue
+  mkdir -p "$B/boot/dtb/rockchip/overlay"
+  # 只收 *.dtbo：overlay 目录里偶尔混着 README/dtb，没必要进资产
+  find "$d" -maxdepth 1 -name '*.dtbo' -exec cp -a {} "$B/boot/dtb/rockchip/overlay/" \;
+  OVL_N=$n; OVL_SRC=${d#"$SYSROOT"}
+  printf '    overlay: %s（%d 个 .dtbo，%.1f MB）\n' "${d#"$SYSROOT"}" "$n" \
+    "$(du -sm "$B/boot/dtb/rockchip/overlay" | cut -f1)"
+  break
+done
+[ "$OVL_N" -gt 0 ] || printf '\033[1;33m    注意：镜像里没找到任何 .dtbo —— RK3588 的 panthor 叠层将不可用（3566/3568/3576 的 panfrost 不受影响）\033[0m\n'
+if [ "$OVL_N" -gt 0 ] && [ ! -f "$B/boot/dtb/rockchip/overlay/rockchip-rk3588-panthor-gpu.dtbo" ]; then
+  printf '\033[1;33m    注意：overlay 目录里没有 rockchip-rk3588-panthor-gpu.dtbo（该内核分支未打 Panthor overlay）\033[0m\n'
+fi
+
 cp -a "$SYSROOT/lib/modules/$KERNEL_VER" "$B/lib/modules/"
 [ -f "$SYSROOT/boot/extlinux/extlinux.conf" ] && cp -a "$SYSROOT/boot/extlinux/extlinux.conf" "$B/boot/extlinux/"
+
+# --- GPU 固件（panthor 链路里唯一不在 /boot 也不在 /lib/modules 的东西）------
+# panthor.ko 起来以后要 request_firmware("arm/mali/arch10.8/mali_csffw.bin")
+# （2026-12-01 在 cm3588-nas 上 `modinfo -F firmware` 实测），缺它的话设备树叠得再对
+# 也只是 dmesg 里一行 "Direct firmware load for ... failed"。这份固件在 Armbian 上
+# 由 armbian-firmware 提供，openEuler 仓库里的 linux-firmware 不一定有 Arm 那部分 ——
+# 所以整棵 arm/mali 目录（6 个 arch、~1.8 MB）随资产走，比让板子去网上抓靠谱。
+FW_N=0; FW_SRC=""
+for d in "$SYSROOT/usr/lib/firmware/arm/mali" "$SYSROOT/lib/firmware/arm/mali"; do
+  [ -d "$d" ] || continue
+  mkdir -p "$B/lib/firmware/arm/mali"
+  # `"$d"/.` 而不是 `"$d"`：前者把内容铺进已存在的目标，后者会在里面再套一层 mali/
+  cp -a "$d"/. "$B/lib/firmware/arm/mali/"
+  FW_N=$(find "$B/lib/firmware/arm/mali" -name '*.bin' 2>/dev/null | wc -l | tr -d ' ')
+  FW_SRC=${d#"$SYSROOT"}
+  printf '    GPU 固件: %s（%d 个 .bin，%.1f MB）\n' "${d#"$SYSROOT"}" "$FW_N" \
+    "$(du -sm "$B/lib/firmware/arm/mali" | cut -f1)"
+  break
+done
+[ "$FW_N" -gt 0 ] || printf '\033[1;33m    注意：镜像里没有 arm/mali 的 CSF 固件 —— RK3588 的 panthor 加载会失败（panfrost 家族不需要）\033[0m\n'
+
 # 顺手把原 cmdline 存一份，构建时按它改写（不自己凭空捏 root=/console=）
 [ -f "$SYSROOT/boot/armbianEnv.txt" ] && cp -a "$SYSROOT/boot/armbianEnv.txt" "$B/boot/" || true
 
@@ -170,6 +223,12 @@ log "生成清单"
   echo "model=$MODEL"
   echo "kernel=$KERNEL_VER"
   echo "dtb=$DTB"
+  # overlays=0 意味着这块资产的镜像里没有 .dtbo —— RK3588 的 panthor 叠层用不了
+  echo "overlays=$OVL_N"
+  echo "overlay_src=${OVL_SRC:-none}"
+  # csf_fw=0 意味着资产里没有 Arm Mali CSF 固件 —— RK3588 的 panthor 起不来
+  echo "csf_fw=$FW_N"
+  echo "csf_src=${FW_SRC:-none}"
   echo "built_at=$(date -u +%FT%TZ)"
   echo "source=$MODE:$SRC"
   echo "--- bootloader sha256 ---"

@@ -28,6 +28,9 @@ die()  { printf '\033[1;31m[DNF-REPAIR-ERR] %s\033[0m\n' "$*" >&2; exit 1; }
 REPO_DIR=/etc/yum.repos.d
 BAK_DIR="$REPO_DIR/.orig-bak"
 FIXED="$REPO_DIR/000-openeuler-fixed.repo"
+# 构建期 switch-cn-repo.sh 写的那份国内源：它本身就是「实测可达 + 固定单 baseurl」，
+# 正是希望随镜像出厂的一份 —— 修复步骤必须留着它，只有它 makecache 不过才回退到自写单源
+CN_FILE="$REPO_DIR/openEuler-cn.repo"
 
 # ---- 版本/架构：从 rootfs 自身读取，不靠调用方传参 ----
 # 坑（2026-11-27 CI 实证）：openEuler 的 VERSION_ID 只有 "24.03"，而源站目录名是
@@ -73,6 +76,7 @@ shopt -s nullglob
 need_backup=0
 for f in "$REPO_DIR"/*.repo; do
   [ "$(basename "$f")" = "$(basename "$FIXED")" ] && continue
+  [ "$(basename "$f")" = "$(basename "$CN_FILE")" ] && continue
   if [ ! -e "$BAK_DIR/$(basename "$f")" ]; then
     cp -a "$f" "$BAK_DIR/" && need_backup=1
   fi
@@ -80,6 +84,7 @@ done
 for f in "$REPO_DIR"/*.repo; do
   [ -f "$f" ] || continue
   [ "$(basename "$f")" = "$(basename "$FIXED")" ] && continue
+  [ "$(basename "$f")" = "$(basename "$CN_FILE")" ] && continue
   mv -f "$f" "$f.disabled" 2>/dev/null || true
 done
 shopt -u nullglob
@@ -128,6 +133,21 @@ verify_repo() {
   dnf -y --setopt=timeout=30 --setopt=retries=1 makecache --refresh \
     >"/tmp/dnf-repair-makecache-$tag.log" 2>&1
 }
+
+# 优先复用已烘焙的国内源：它已经过站点实测，且是要随镜像出厂的那一份。
+# 只有它自身不可用时才禁用并落到下面的自写单源（板上可 `switch-cn-repo.sh` 重选）。
+if [ -f "$CN_FILE" ]; then
+  log "检测到国内源 $(basename "$CN_FILE")，优先复用"
+  if verify_repo cn; then
+    info "国内源 makecache 成功，不再生成 fixed 单源"
+    dnf clean all >/dev/null 2>&1 || true
+    log "dnf 源修复完成：沿用国内源 + 缓存清空"
+    exit 0
+  fi
+  warn "国内源 makecache 失败，禁用后回退单源（详见 /tmp/dnf-repair-makecache-cn.log）"
+  tail -12 /tmp/dnf-repair-makecache-cn.log >&2 || true
+  mv -f "$CN_FILE" "$CN_FILE.disabled" 2>/dev/null || true
+fi
 
 log "配置主源: 华为云"
 write_repo "https://mirrors.huaweicloud.com/openeuler"

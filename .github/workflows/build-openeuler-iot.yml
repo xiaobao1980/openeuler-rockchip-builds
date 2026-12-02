@@ -186,8 +186,8 @@ jobs:
           sudo apt-get update -qq
           # lvm2: openEuler 整机镜像根分区在 LVM 里；parted: partprobe
           sudo apt-get install -y -qq --no-install-recommends \
-            xz-utils zstd e2fsprogs gdisk parted lvm2 rsync qemu-utils jq
-          for t in xz zstd mkfs.ext4 sgdisk partprobe vgchange rsync qemu-img jq od; do
+            xz-utils zstd e2fsprogs gdisk parted lvm2 rsync qemu-utils jq device-tree-compiler
+          for t in xz zstd mkfs.ext4 sgdisk partprobe vgchange rsync qemu-img jq od dtc fdtoverlay; do
             printf '%-10s %s\n' "$t" "$(command -v $t || echo MISSING)"
           done
 
