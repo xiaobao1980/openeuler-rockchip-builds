@@ -663,16 +663,21 @@ log "写 USB 自动挂载 + audio-switch"
 # USB 文件系统驱动：exFAT/NTFS 是测试 U 盘常见格式，缺则挂载助手 SKIP
 dnf_install_loose ntfs-3g exfatprogs usbutils
 
-# 挂载助手：udev 回调(usb-automount %k) + 手动补挂(usb-automount sda1)，幂等
+# 挂载助手：udev 回调(usb-automount %k $env{ID_FS_TYPE} $env{ID_FS_LABEL}) + 手动补挂(usb-automount sda1)，幂等
 cat > "$R/usr/local/bin/usb-automount" <<'USBAUTOEOF'
 #!/usr/bin/env bash
-# udev 回调：usb-automount <kernel名>  挂载 | usb-automount --remove <kernel名>  卸载
-# 手动补挂：usb-automount sda1（开机服务也是逐个分区调它）
+# udev 回调：usb-automount <kernel名> <fs类型> <卷标...> 挂载 | usb-automount --remove <kernel名> 卸载
+# 手动补挂：usb-automount sda1（开机服务也是逐个分区调它，此时无 fs 类型参数则回退 blkid）
 set -u
 LOG=/var/log/usb-automount.log
 say(){ echo "$(date '+%F %T') $*" >> "$LOG"; }
 [ $# -ge 1 ] || exit 0
 
+# systemd 255+ 的 udev worker 有三重限制，RUN 里直接 mount 必失败：
+#   ① PrivateMounts=yes → 私有 mnt 命名空间，主系统看不到
+#   ② Seccomp_filters=13 + SystemCallErrorNumber=EPERM → mount 被拦，报 permission denied
+# 因此规则用 systemd-run 把挂载交给一次性 scope（普通 service 上下文，主命名空间、
+# 无 seccomp 限制）。本脚本在 scope 里执行，直接 mount 即可，无需 nsenter。
 if [ "$1" = "--remove" ]; then
     dev="/dev/$2"
     mp=$(findmnt -n -o TARGET "$dev" 2>/dev/null | head -1)
@@ -684,15 +689,33 @@ fi
 dev="/dev/$1"
 # 已挂载则跳过（天然幂等：重复调用直接退出）
 findmnt -n "$dev" >/dev/null 2>&1 && exit 0
-# 分区就绪等待：慢盘/大移动硬盘识别慢，最长 10 秒（0.5s × 20）
-WAIT=10
-for i in $(seq 1 $((WAIT*2))); do
-    fstype=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
-    [ -n "$fstype" ] && break
-    sleep 0.5
-done
+
+# ★ 优先使用 udev 事件环境里现成的 ID_FS_TYPE / ID_FS_LABEL。
+# 实测（openEuler 6.1.172 + UAS 桥接盘）：在 udev RUN 回调早期调 blkid 会一直拿不到
+# 结果，等满 10 秒仍 TIMEOUT；但同一时刻 udevadm info 里 ID_FS_TYPE=exfat 早已就绪。
+# 规则用 $env{} 把这两个值传进来，彻底绕开事件早期 blkid 的探测时序问题。
+fstype="${2:-}"
+label=""
+if [ $# -ge 3 ]; then
+    shift 2
+    label="$*"                      # 卷标含空格时被拆成多个参数，这里拼回
+fi
+
+# 手动补挂 / 开机 oneshot 只传设备名：不在 udev 事件上下文，blkid 正常，保留探测+等待
+if [ -z "$fstype" ]; then
+    WAIT=10
+    for i in $(seq 1 $((WAIT*2))); do
+        fstype=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
+        [ -n "$fstype" ] && break
+        sleep 0.5
+    done
+fi
 [ -n "$fstype" ] || { say "TIMEOUT $dev 分区就绪超时"; exit 0; }
-label=$(blkid -o value -s LABEL "$dev" 2>/dev/null | tr -cd '[:alnum:]_-')
+
+if [ -z "$label" ]; then
+    label=$(blkid -o value -s LABEL "$dev" 2>/dev/null)
+fi
+label=$(printf '%s' "$label" | tr -cd '[:alnum:]_-')
 mp="/mnt/usb${label:+-$label}"
 
 mkdir -p "$mp"
@@ -713,18 +736,26 @@ cat > "$R/etc/udev/rules.d/99-usb-automount.rules" <<'USBRULEEOF'
 # 在 openEuler 的 udev 里被 SCSI/ata 层接管，ID_BUS 会是 ata，但它仍有 ID_USB_DRIVER=uas
 # 与 ID_USB_TYPE=disk。下面三条 add 规则是「或」关系，任一命中即挂；脚本自身 findmnt 幂等，
 # 多条同时命中也只会挂一次。remove 同理。
+# ★ add 规则把 udev 已探测好的 $env{ID_FS_TYPE} / $env{ID_FS_LABEL} 直接传给脚本，
+#   不在 RUN 里重新 blkid：事件早期 blkid 会拿不到结果（实测 UAS 盘等满 10s 仍 TIMEOUT，
+#   而 udev 事件环境里 ID_FS_TYPE 早已就绪）。卷标含空格时由脚本拼回剩余参数。
+# ★★ 必须用 systemd-run 包一层：systemd 255 的 udev worker 带 PrivateMounts=yes +
+#   seccomp（SystemCallErrorNumber=EPERM），RUN 里直接 mount 报 permission denied，
+#   即使 nsenter -t 1 -m 也一样被 seccomp 拦。systemd-run 起的一次性 scope 是普通
+#   service 上下文（主命名空间 / 无 mount seccomp 限制），实测挂载成功。
+#   --collect 让 scope 结束后自动回收，不留僵尸 unit。
 ACTION=="add",    SUBSYSTEM=="block", ENV{ID_FS_TYPE}!="", ENV{ID_BUS}=="usb", \
-    RUN+="/usr/local/bin/usb-automount %k"
+    RUN+="/usr/bin/systemd-run --collect --unit=usb-mount-%k /usr/local/bin/usb-automount %k $env{ID_FS_TYPE} $env{ID_FS_LABEL}"
 ACTION=="add",    SUBSYSTEM=="block", ENV{ID_FS_TYPE}!="", ENV{ID_USB_DRIVER}=="uas", \
-    RUN+="/usr/local/bin/usb-automount %k"
+    RUN+="/usr/bin/systemd-run --collect --unit=usb-mount-%k /usr/local/bin/usb-automount %k $env{ID_FS_TYPE} $env{ID_FS_LABEL}"
 ACTION=="add",    SUBSYSTEM=="block", ENV{ID_FS_TYPE}!="", ENV{ID_USB_TYPE}=="disk", \
-    RUN+="/usr/local/bin/usb-automount %k"
+    RUN+="/usr/bin/systemd-run --collect --unit=usb-mount-%k /usr/local/bin/usb-automount %k $env{ID_FS_TYPE} $env{ID_FS_LABEL}"
 ACTION=="remove", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", \
-    RUN+="/usr/local/bin/usb-automount --remove %k"
+    RUN+="/usr/bin/systemd-run --collect --unit=usb-umount-%k /usr/local/bin/usb-automount --remove %k"
 ACTION=="remove", SUBSYSTEM=="block", ENV{ID_USB_DRIVER}=="uas", \
-    RUN+="/usr/local/bin/usb-automount --remove %k"
+    RUN+="/usr/bin/systemd-run --collect --unit=usb-umount-%k /usr/local/bin/usb-automount --remove %k"
 ACTION=="remove", SUBSYSTEM=="block", ENV{ID_USB_TYPE}=="disk", \
-    RUN+="/usr/local/bin/usb-automount --remove %k"
+    RUN+="/usr/bin/systemd-run --collect --unit=usb-umount-%k /usr/local/bin/usb-automount --remove %k"
 USBRULEEOF
 
 # 开机补挂：udev add 只在"插入瞬间"触发，开机时已插的盘靠这个 oneshot 轮询补挂
