@@ -36,6 +36,11 @@
 #   libdrm 2.4.124 / meson 1.5.2 / ninja 1.11.1 / python3-mako 1.3.5 —— 全部够用，
 #   25.0.7 用到的 -D 选项（gallium-drivers/llvm/glx/platforms/egl/gbm/opengl/gles1/
 #   gles2/glvnd/libunwind/lmsensors/valgrind）在 25.0.7 的 meson_options.txt 里都还在。
+#
+#   但 25.0.7 多了一个**配置期硬依赖 PyYAML**（meson.build:957-963 直接
+#   `import yaml` 失败即 error）；24.0.3 的同一处只 import mako。所以 toolchain
+#   清单里必须带 python3-pyyaml（SP4 update 仓有 python3-pyyaml / python3-yaml 两个名）。
+#   2026-12-02 CI 首次踩到：meson 报 "PyYAML required to build mesa" 后整个 mesa 步骤退出。
 # ----------------------------------------------------------------------------
 
 # 与 integrate-iot.sh / integrate-desktop.sh 同接口：
@@ -179,10 +184,12 @@ dnf_repair_sources || die "dnf 源修复失败，构建依赖必然装不上，�
 # 1. 构建依赖（工具链必须齐，缺一项直接死，别拖到 meson 才爆）
 # ---------------------------------------------------------------------------
 log "安装构建依赖（dnf）"
+# python3-pyyaml：25.0.7 的 meson.build:963 硬性 import yaml（24.0.3 只要 mako）——
+# RK3588 走 25.0.7，漏装就是在 meson 配置期爆 "PyYAML required to build mesa"。
 cr "dnf -y --setopt=install_weak_deps=False --setopt=timeout=30 --setopt=retries=2 install \
   meson ninja-build gcc gcc-c++ make bison flex pkgconf-pkg-config \
-  python3 python3-mako" >/tmp/mesa-dnf-tools.log 2>&1 \
-  || { tail -30 /tmp/mesa-dnf-tools.log >&2; die "Mesa 构建工具链安装失败（meson/ninja/python3-mako 缺失）"; }
+  python3 python3-mako python3-pyyaml" >/tmp/mesa-dnf-tools.log 2>&1 \
+  || { tail -30 /tmp/mesa-dnf-tools.log >&2; die "Mesa 构建工具链安装失败（meson/ninja/python3-mako/python3-pyyaml 缺失）"; }
 
 # 开发库：逐个装、容忍缺失。llvm 故意不装（panfrost/swrast(softpipe) 都不需要）。
 dnf_install_loose \
@@ -194,9 +201,13 @@ dnf_install_loose \
 _LDRM=$(cr 'pkg-config --modversion libdrm' 2>/dev/null | tail -1 || echo '?')
 _MSN=$(cr 'meson --version' 2>/dev/null | tail -1 || echo '?')
 # 顶层 meson.build 里 _drm_ver 三个 tag（24.1.7/24.2.8/25.0.7）都是 2.4.109，
-# SP4 仓库给的是 2.4.124；panthor 的 UAPI 头由 Mesa 自带，所以 libdrm 不是瓶颈。
+# SP4 rootfs 实测 2.4.119（2026-12-02 CI）；panthor 的 UAPI 头由 Mesa 自带，libdrm 不是瓶颈。
 info "libdrm(系统): ${_LDRM}（Mesa 侧门槛 2.4.109；panthor 走裸 ioctl + Mesa 自带 drm-uapi 头）"
-info "meson: ${_MSN}（Mesa 25.x 需 >= 1.0，SP4 仓库 1.5.2）"
+info "meson: ${_MSN}（Mesa 25.x 需 >= 1.0；SP4 everything 仓 1.5.2、update 仓给到 1.11.1）"
+# 配置期硬依赖：meson 在跑任何 probe 之前就把 mako/yaml 缺失误报成「libdrm 版本不足」
+# 那类含糊错误，所以这里显式 import 一次（yaml 仅 25.0.7+ 需要）
+cr 'python3 -c "import mako, yaml"' \
+  || die "chroot 内 python3 缺 mako 或 yaml（python3-mako / python3-pyyaml 未装上）—— Mesa 25.x 的 meson.build 会直接 error 退出"
 # X11 头是 glx=dri + platforms=x11 的硬依赖，缺失时 meson 报得含糊，这里提前拦下
 cr 'pkg-config --exists x11 && pkg-config --exists xcb && pkg-config --exists xcb-dri3 && pkg-config --exists xrandr' \
   || die "X11/XCB 开发头缺失（libX11-devel/libxcb-devel/libXrandr-devel 未装上），meson 无法配置 glx=dri"
@@ -246,7 +257,7 @@ log "== 编译 Mesa（panfrost 用户态 + GBM/EGL 后端）=="
     -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled \
     --buildtype=release -Doptimization=2 \
     && ninja -C build install && ldconfig" ) \
-  || die "Mesa 编译失败（查上方 meson 输出：常见为 libdrm 版本不足或缺 X11 开发头）"
+  || die "Mesa 编译失败（查上方 meson 输出：常见为缺 python3-mako/python3-pyyaml、缺 X11 开发头、libdrm 版本不足）"
 
 # ---------------------------------------------------------------------------
 # 4. 产物断言（编译"成功"但驱动没出来 = 白干，当场拦下）
