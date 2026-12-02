@@ -41,6 +41,12 @@
 #   `import yaml` 失败即 error）；24.0.3 的同一处只 import mako。所以 toolchain
 #   清单里必须带 python3-pyyaml（SP4 update 仓有 python3-pyyaml / python3-yaml 两个名）。
 #   2026-12-02 CI 首次踩到：meson 报 "PyYAML required to build mesa" 后整个 mesa 步骤退出。
+#
+#   同一天 CI 第二次踩到的另一个 25.x 差异：`swrast` 在 25.0.7 里只是
+#   softpipe,llvmpipe 的别名，会把 llvmpipe 一并打开 → 与 -Dllvm=disabled 冲突报错。
+#   25.x 必须传 `softpipe`（产物名仍是 swrast_dri.so），24.0.3 传 `swrast`。
+#   25.0.7 的 [with_gallium_panfrost, ['panfrost_dri.so', 'panthor_dri.so']] 也在
+#   CI 里得到实证：rk3588 只开 panfrost 就同时出 panthor_dri.so。
 # ----------------------------------------------------------------------------
 
 # 与 integrate-iot.sh / integrate-desktop.sh 同接口：
@@ -105,11 +111,30 @@ fi
 #                          24.2+ 的 targets/dril 会把 panthor_dri.so 一起装出来
 #   arm,mali-450         → lima      3528（Mali-450 MP2，比 Bifrost 早一代，panfrost 不认；
 #                          vendor 内核带 lima.ko，缺 lima_dri.so 就永远只有 swrast）
-GALLIUM="${GALLIUM:-panfrost,swrast}"
+#
+# 软渲染那一项的名字必须跟 Mesa 版本匹配（2026-12-02 CI 实测）：
+#   24.0.3：choices 里只有 'swrast'，它就是软渲染驱动名 → 传 swrast（板端实测组合）。
+#   25.0.7：'swrast' 降级成 'softpipe,llvmpipe' 的别名（meson.build:177-180），
+#           而 meson.build:191 因此把 with_gallium_llvmpipe 也打开，
+#           于是 -Dllvm=disabled 时 meson.build:1845 直接
+#           error("llvmpipe requires LLVM and is enabled, but LLVM is disabled")。
+#           改传 'softpipe' 即可：meson.build:211 是
+#           with_gallium_swrast = with_gallium_softpipe or with_gallium_llvmpipe，
+#           而 targets/dril/meson.build:106 用它决定产物名 —— 出来的还是 swrast_dri.so，
+#           所以下面的 DRI_EXPECT 两种版本都写 swrast，别改成 softpipe。
+swr_name() { # $1=MESA_TAG → 该版本应传的软件渲染驱动名
+  local v="${1#mesa-}" M m
+  M="${v%%.*}"; v="${v#*.}"; m="${v%%.*}"
+  case "$M$m" in *[!0-9]*) echo swrast; return ;; esac   # 判不了就沿用旧写法，别自作主张
+  if [ "$M" -gt 24 ] || { [ "$M" -eq 24 ] && [ "$m" -ge 2 ]; }; then echo softpipe; else echo swrast; fi
+}
+_SWR="$(swr_name "$MESA_TAG")"
+GALLIUM="${GALLIUM:-panfrost,$_SWR}"
 DRI_EXPECT=(panfrost swrast)
 case "$FAMILY" in
-  rk3528) GALLIUM="lima,swrast"; DRI_EXPECT=(lima swrast) ;;
+  rk3528) GALLIUM="lima,$_SWR"; DRI_EXPECT=(lima swrast) ;;
 esac
+info "软渲染驱动名: $_SWR（Mesa $MESA_TAG；产物统一是 swrast_dri.so）"
 
 SRC="$R/opt/rk-src"
 mkdir -p "$SRC"
