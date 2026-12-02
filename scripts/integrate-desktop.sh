@@ -709,9 +709,21 @@ chmod +x "$R/usr/local/bin/usb-automount"
 
 cat > "$R/etc/udev/rules.d/99-usb-automount.rules" <<'USBRULEEOF'
 # USB 存储自动挂载（integrate-desktop.sh 写入）
-ACTION=="add",    SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_TYPE}!="", \
+# 不能用 ID_BUS=="usb" 单一判定：UASP 桥接盘（JMS583 / ADATA 等 NVMe/SATA→USB 盒）
+# 在 openEuler 的 udev 里被 SCSI/ata 层接管，ID_BUS 会是 ata，但它仍有 ID_USB_DRIVER=uas
+# 与 ID_USB_TYPE=disk。下面三条 add 规则是「或」关系，任一命中即挂；脚本自身 findmnt 幂等，
+# 多条同时命中也只会挂一次。remove 同理。
+ACTION=="add",    SUBSYSTEM=="block", ENV{ID_FS_TYPE}!="", ENV{ID_BUS}=="usb", \
+    RUN+="/usr/local/bin/usb-automount %k"
+ACTION=="add",    SUBSYSTEM=="block", ENV{ID_FS_TYPE}!="", ENV{ID_USB_DRIVER}=="uas", \
+    RUN+="/usr/local/bin/usb-automount %k"
+ACTION=="add",    SUBSYSTEM=="block", ENV{ID_FS_TYPE}!="", ENV{ID_USB_TYPE}=="disk", \
     RUN+="/usr/local/bin/usb-automount %k"
 ACTION=="remove", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", \
+    RUN+="/usr/local/bin/usb-automount --remove %k"
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_USB_DRIVER}=="uas", \
+    RUN+="/usr/local/bin/usb-automount --remove %k"
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_USB_TYPE}=="disk", \
     RUN+="/usr/local/bin/usb-automount --remove %k"
 USBRULEEOF
 
