@@ -116,6 +116,8 @@ on:
 
 permissions:
   contents: write
+  # 缺 boot 资产时自动触发 publish-boot-assets.yml 需要 workflow_dispatch 权限
+  actions: write
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -253,13 +255,41 @@ jobs:
           TAG=$(gh release list --repo "$GITHUB_REPOSITORY" -L 100 --json tagName \
                 --jq '.[].tagName' | grep -E "^boot-${BOARD}-" | head -1 || true)
           if [ -z "$TAG" ]; then
-            AVAIL=$(gh release list --repo "$GITHUB_REPOSITORY" -L 100 --json tagName \
-                    --jq '.[].tagName' | grep -E '^boot-' | tr '\n' ' ' || true)
-            echo "::error::$BOARD 还没有 boot 资产 Release（期望 boot-${BOARD}-*）。"
-            echo "::error::先发布资产：gh workflow run publish-boot-assets.yml -f board=$BOARD -f armbian_repo=xiaobao1980/armbian-custom-builds -f armbian_tag=<该板的 Armbian Release tag>"
-            echo "::error::或在板上抓：sudo BOARD=$BOARD ./scripts/make-boot-assets.sh --from-dev /dev/mmcblk0"
-            echo "::error::本仓库现有 boot 资产：${AVAIL:-（无）}"
-            exit 1
+            # 缺 boot 资产不再直接失败让人手工触发：自动跑 publish-boot-assets.yml 补齐。
+            # 该流自身依赖板卡的 Armbian 源镜像（xiaobao1980/armbian-custom-builds 里含
+            # *.img.xz 的 Release）；真没源的板（如 h96-m9）会在 publish 里失败，届时带着
+            # 原因退出，不再空转桌面构建。轮询而非 gh run watch：watch 在 CI 里遇 API 抖动
+            # 会整步挂掉（实测 EOF 断流），状态查询失败只是下一轮重试。
+            echo "::notice::$BOARD 无 boot 资产，自动触发 publish-boot-assets.yml"
+            BEFORE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            gh workflow run publish-boot-assets.yml -R "$GITHUB_REPOSITORY" -f board="$BOARD"
+            RID=""
+            for _i in $(seq 1 30); do
+              sleep 10
+              RID=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/publish-boot-assets.yml/runs" \
+                    -f per_page=10 --jq "[.workflow_runs[] | select(.created_at >= \"$BEFORE\")][0].id // empty" 2>/dev/null || true)
+              [ -n "$RID" ] && break
+            done
+            [ -n "$RID" ] || { echo "::error::publish-boot-assets 触发后 5 分钟未见运行记录"; exit 1; }
+            echo "等待 publish run $RID（上限 60 分钟）：https://github.com/$GITHUB_REPOSITORY/actions/runs/$RID"
+            ST=""
+            for _i in $(seq 1 120); do
+              sleep 30
+              ST=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RID" \
+                   --jq '.status + "|" + (.conclusion // "")' 2>/dev/null || true)
+              case "$ST" in completed*) break ;; esac
+            done
+            case "$ST" in
+              completed\|success) ;;
+              completed\|*)
+                echo "::error::publish-boot-assets($BOARD) 结论 ${ST#completed|}，详见上面链接"
+                echo "::error::常见原因：该板没有可用源镜像 Release —— 补一个含 *.img.xz 的 armbian_tag，或给 publish 传 image_url"
+                exit 1 ;;
+              *) echo "::error::等待 publish run $RID 超时（60 分钟）"; exit 1 ;;
+            esac
+            TAG=$(gh release list --repo "$GITHUB_REPOSITORY" -L 100 --json tagName \
+                  --jq '.[].tagName' | grep -E "^boot-${BOARD}-" | head -1 || true)
+            [ -n "$TAG" ] || { echo "::error::publish 成功但仍找不到 boot-${BOARD}-* Release"; exit 1; }
           fi
           echo "boot 资产 Release：$TAG"
           echo "kver=$KERNEL_VER" >> "$GITHUB_OUTPUT"
