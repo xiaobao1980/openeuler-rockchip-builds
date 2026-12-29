@@ -147,6 +147,13 @@ if [ ! -f "$B/boot/dtb/rockchip/$DTB" ] && [ -d "$SYSROOT/boot/dtb/rockchip" ]; 
   _n=$(find "$SYSROOT/boot/dtb/rockchip" -maxdepth 1 -name '*.dtb' | wc -l | tr -d ' ')
   if [ "$_n" = 1 ]; then
     _d=$(find "$SYSROOT/boot/dtb/rockchip" -maxdepth 1 -name '*.dtb' -exec basename {} \;)
+    # SoC 家族护栏（与 build-image.sh 同款）：镜像唯一 dtb 与本板不是同一代 SoC，
+    # 说明选源选到了别的板的镜像 —— 在这里停，比让错资产发出去再污染下游便宜得多。
+    _p1=$(printf '%s' "$DTB" | sed -E 's/^([[:alpha:]]+[0-9]+).*/\1/')
+    _p2=$(printf '%s' "$_d"  | sed -E 's/^([[:alpha:]]+[0-9]+).*/\1/')
+    if [ "$_p1" != "$DTB" ] && [ "$_p2" != "$_d" ] && [ "$_p1" != "$_p2" ]; then
+      die "镜像里的 dtb（$_d，SoC $_p2）与板卡 $BOARD（$DTB，SoC $_p1）不匹配 —— 这张镜像不是本板的。传与板卡匹配的 armbian_tag / 镜像来源"
+    fi
     printf '\033[1;33m    注意：%s 不存在，采用镜像里唯一的 %s\033[0m\n' "$DTB" "$_d"
     DTB=$_d
     cp -a "$SYSROOT/boot/dtb/rockchip/$DTB" "$B/boot/dtb/rockchip/"

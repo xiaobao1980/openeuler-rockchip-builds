@@ -141,6 +141,15 @@ if [ ! -f "$BA/boot/dtb/rockchip/$DTB" ] && [ -d "$BA/boot/dtb/rockchip" ]; then
   _n=$(find "$BA/boot/dtb/rockchip" -maxdepth 1 -name '*.dtb' | wc -l | tr -d ' ')
   if [ "$_n" = 1 ]; then
     _d=$(find "$BA/boot/dtb/rockchip" -maxdepth 1 -name '*.dtb' -exec basename {} \;)
+    # SoC 家族护栏：dtb 文件名以 rkNNNN 开头（rk3588s 归一到 rk3588）。两边都能解析
+    # 却不相等 → 资产抽自另一块/另一代板的镜像，必须停 —— 静默换 dtb 会把隔壁板的
+    # 设备树烘进产物（cm3588-nas 曾拿到 rk3576-h96-m9s.dtb），显卡、网口、panthor
+    # 预叠全部对不上， yet 构建全绿出坏图。
+    _p1=$(printf '%s' "$DTB"  | sed -E 's/^([[:alpha:]]+[0-9]+).*/\1/')
+    _p2=$(printf '%s' "$_d"   | sed -E 's/^([[:alpha:]]+[0-9]+).*/\1/')
+    if [ "$_p1" != "$DTB" ] && [ "$_p2" != "$_d" ] && [ "$_p1" != "$_p2" ]; then
+      die "boot 资产里的 dtb（$_d，SoC $_p2）与本板 $BOARD（$DTB，SoC $_p1）不是同一代 —— 资产抽错镜像了。重跑 publish-boot-assets.yml 并传与板卡匹配的 armbian_tag / image_url"
+    fi
     info "⚠ DTB 以资产为准：$DTB → $_d"
     DTB=$_d
   fi

@@ -104,6 +104,7 @@ jobs:
           IMAGE_URL: ${{ inputs.image_url }}
           REPO: ${{ inputs.armbian_repo }}
           TAG: ${{ inputs.armbian_tag }}
+          BOARD: ${{ inputs.board }}
         run: |
           set -euo pipefail
           mkdir -p in
@@ -111,14 +112,28 @@ jobs:
             URL="$IMAGE_URL"
           else
             if [ -z "$TAG" ]; then
-              # 取最近一个含 *.img.xz 的 Release。
+              # 取最近一个「含 *.img.xz 且 Release 名/资产名对得上本板卡」的 Release。
+              # 只按"最新含 img.xz"筛会抽到别的板的镜像（cm3588-nas 曾抓到 h96-m9 的
+              # 镜像，出的 boot 资产全是 rk3576 dtb —— 下游整块板起不来还全绿）。
+              # 比较前两边都做归一化（小写 + 只留 a-z0-9），吃掉 -/_/空格 的差异。
               # 注意：gh release list 的 --json 不支持 assets 字段（只有 tagName/isLatest 等），
               # 老写法 `--json tagName,assets` 在 runner 上直接报 "Unknown JSON field: assets"
               # 并 exit 1。改用 gh api 拉 releases（含 assets），一次请求即可筛出目标 tag。
+              # 板 id 拆成归一化 token（h96-m9 → h96 m9），要求 tag 名或某个资产名
+              # **同时**包含全部 token —— 只按"最新含 img.xz"筛曾让 cm3588-nas 抓到
+              # h96-m9 的镜像；整串精确匹配又会被 H96_Max_M9 这类写法漏掉。
+              MATCH=""
+              for _t in $(printf '%s' "$BOARD" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' ' '); do
+                MATCH="$MATCH and contains(\"$_t\")"
+              done
+              MATCH=${MATCH# and }
               TAG=$(gh api "repos/$REPO/releases?per_page=30" \
-                    --jq '.[] | select(any(.assets[]?; .name | endswith(".img.xz"))) | .tag_name' \
+                    --jq ".[] | select(any(.assets[]?; .name | endswith(\".img.xz\")))
+                          | select( ((.tag_name // \"\") | ascii_downcase | gsub(\"[^a-z0-9]\"; \"\") | $MATCH)
+                                 or any(.assets[]?; .name | ascii_downcase | gsub(\"[^a-z0-9]\"; \"\") | $MATCH) )
+                          | .tag_name" \
                     | awk 'NR==1')
-              [ -n "$TAG" ] || { echo "::error::$REPO 里没有含 *.img.xz 的 Release"; exit 1; }
+              [ -n "$TAG" ] || { echo "::error::$REPO 里没有名字含「$BOARD」且带 *.img.xz 的 Release。请显式传 armbian_tag，或用 image_url 给镜像直链"; exit 1; }
               echo "自动选择 Release: $TAG"
             fi
             URL=$(gh release view "$TAG" --repo "$REPO" --json assets \
