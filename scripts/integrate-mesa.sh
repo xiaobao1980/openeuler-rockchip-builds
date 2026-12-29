@@ -300,21 +300,24 @@ done
 if [ "$PANTHOR_WANT" = 1 ]; then
   [ -e "$DRI/panthor_dri.so" ] || die \
     "panthor_dri.so 未产出：$MESA_TAG 没能开出 CSF 入口，RK3588 的 GPU 只剩 swrast（桌面纯软渲染）。查 src/gallium/targets/dril/meson.build 是否含 panthor_dri.so"
-  # 光有名字不够：megadriver 里必须真有 __driDriverGetExtensions_panthor 这个 loader 入口，
-  # 否则 DRM 驱动名 panthor 打开的 render 节点找不到用户态驱动（dmesg 正常但 glxinfo 软渲染）
-  #
-  # 注意：这里不能在 chroot 里用 `readelf --dyn-syms` 校验。openEuler minimal rootfs
-  # 默认不带 binutils（本脚本工具链清单也没装 readelf），`cr "readelf ... | grep -c || true"`
-  # 会因 readelf 不存在 → 管道空 → _sym=0，把编译好的 Mesa 误判成「入口没编进去」而 die。
-  # 动态符号名在 .dynstr 段里是明文，直接在宿主机侧 grep -a 搜 megadriver 二进制即可，
-  # 既不需要 binutils，也不需要 chroot，实测 grep -a 与 readelf 对同一符号命中数一致。
-  _tgt=$(readlink -f "$DRI/panthor_dri.so" 2>/dev/null || echo "$DRI/panthor_dri.so")
-  _rel="${_tgt#"$R"}"
+  # CSF 前端的真正分水岭是这一个源文件（24.0.3 没有、24.1.7 起才有）—— 直接查树，
+  # 比在产物里找符号可靠：25.0.7 的 dril_target.c:591-592 把 panfrost/panthor 的
+  # loader 入口**无条件** DEFINE 出来，入口符号在不在，跟 CSF 前端有没有编进去无关。
+  [ -f "$SRC/mesa-src/src/gallium/drivers/panfrost/pan_csf.c" ] || die \
+    "源码树里没有 src/gallium/drivers/panfrost/pan_csf.c —— $MESA_TAG 不带 CSF 前端，panthor_dri.so 只是空入口"
+  # loader 入口仍要核一次：libgbm/libEGL 按 DRM 驱动名 dlopen panthor_dri.so 之后
+  # dlsym("__driDriverGetExtensions_panthor")。
+  # 不在 chroot 里 readelf：openEuler minimal rootfs 默认不带 binutils，readelf 缺失
+  # → 空输出 → 计 0，把好产物误判成「入口没编进去」（上一版还叠加了 strip 失败把宿主机
+  # 绝对路径塞给 chroot 的问题）。动态符号名在 .dynstr 里是明文，宿主机 grep -a 即可，
+  # 实测与 readelf 对同一符号命中数一致。
+  _tgt=$(readlink -f "$DRI/panthor_dri.so")
+  [ -f "$_tgt" ] || die "panthor_dri.so 指向的文件不存在：$_tgt"
   _sym=$(grep -a -c '__driDriverGetExtensions_panthor' "$_tgt" 2>/dev/null || echo 0)
   _sym=${_sym//[!0-9]/}; _sym=${_sym:-0}
   [ "${_sym:-0}" -ge 1 ] || die \
-    "panthor_dri.so 存在但里面没有 __driDriverGetExtensions_panthor 符号（$_rel）—— 这份 Mesa 的 panthor 入口没编进去"
-  info "panthor_dri.so: 入口符号 OK（$_rel，panthor loader x$_sym）"
+    "megadriver（$_tgt）里没有 __driDriverGetExtensions_panthor 符号 —— panthor 驱动名打不开用户态入口"
+  info "panthor OK：pan_csf.c 在树 + $_tgt（loader 入口 x$_sym）"
 fi
 
 # ---------------------------------------------------------------------------
