@@ -17,7 +17,7 @@
 #   ⑥ lightdm 统一显示管理器：autologin-user=<admin> 直接进 UKUI(X11) 会话
 #   ⑦ --media-only=1（或 MEDIA_ONLY=1）：桌面/无桌面共用同一份媒体栈源码与补丁，
 #      media-only 跳过 UKUI/lightdm/graphical.target/kiosk，
-#      只留 libplacebo/mpp/rga/ffmpeg-rockchip(锁 9.1, pitch 补丁)/mpv + mpv-auto 的 KMS 后端链。
+#      只留 libplacebo/mpp/rga/ffmpeg-rockchip(锁 9.1)/mpv + mpv-auto 的 KMS 后端链。
 #      libdisplay-info 是 mpv drm VO 硬依赖（解析 EDID），两种模式都编译。
 #
 # 前置：openEuler aarch64 rootfs、arm runner（chroot 原生编译）、root、网络
@@ -203,8 +203,8 @@ git_clone_retry ""         "$SRC/libdisplay-info" \
 
 # ---- 媒体栈源码（始终，桌面 + 无桌面共用） ----
 MPV_TAG=v0.41.0
-# ffmpeg-rockchip 必须锁 9.1（libavcodec 63）：pitch 补丁按此分支的 rkmppdec.c 对齐，
-# 跟随默认分支 HEAD 一旦上游改版，补丁会 die 导致构建失败（宁可硬失败不可静默坏镜像）。
+# ffmpeg-rockchip 锁 9.1（libavcodec 63）：与 media_stack_verify() 的 libavcodec 63 断言对齐，
+# 跟随默认分支 HEAD 一旦上游改版，产物断言会 die（宁可硬失败不可静默坏镜像）。
 FFMPEG_TAG=9.1
 git_clone_retry ""         "$SRC/libplacebo" https://github.com/haasn/libplacebo.git
 git_clone_retry jellyfin-mpp "$SRC/mpp" https://github.com/nyanmisaka/mpp.git https://gitee.com/nyanmisaka/mpp.git
@@ -251,19 +251,12 @@ MPV_CONF="--prefix=/usr/local --buildtype=release $_X11 -Ddrm=enabled -Dwayland=
 # 放在查缓存之前有三重意义：① 坏源码/上游改版必须挡在缓存门外，不能靠「键一样」
 # 蒙混；② 命中路径的 rootfs 里 /opt/rk-src 会原样进成品镜像，打过补丁的源码才
 # 与缓存产物一致；③ 补丁应用只要秒级。
-log "应用 ffmpeg-rockchip 10-bit pitch 补丁"
-( cd "$SRC/ffmpeg-rockchip"
-  if grep -qs 'rk3576-10bit-pitch' libavcodec/rkmppdec.c; then
-    info "pitch 补丁已在（重复执行或上游已含），跳过"
-  elif git apply --check "$HERE/ffmpeg-rockchip-10bit-pitch.patch" 2>/dev/null; then
-    git apply "$HERE/ffmpeg-rockchip-10bit-pitch.patch" && info "pitch 补丁已应用 (git apply)"
-  elif patch -p1 -F 0 --dry-run --forward < "$HERE/ffmpeg-rockchip-10bit-pitch.patch" >/dev/null 2>&1; then
-    patch -p1 -F 0 --forward < "$HERE/ffmpeg-rockchip-10bit-pitch.patch" >/dev/null && info "pitch 补丁已应用 (patch -p1)"
-  fi
-  grep -q 'rk3576-10bit-pitch' libavcodec/rkmppdec.c || {
-    echo "pitch 补丁未生效：上游 rkmppdec.c 已改版，需重新对齐 scripts/ffmpeg-rockchip-10bit-pitch.patch"
-    exit 1; } ) \
-  || die "ffmpeg-rockchip 10-bit pitch 补丁未能生效"
+# 【2026-12-30 撤销 ffmpeg 10-bit pitch 补丁】此处曾对 NV15/NV20 把 rkmpp_export_frame 的
+#   layer->planes[0].pitch <<= 1，前提是"MPP 的 hor_stride 对 10bit 是像素数"——CM3588(RK3588)
+#   实测证伪：MPP 对 3840 宽 NV15 返回 hor_stride=4864（=4800 数据 + 64 对齐），单位本就是字节。
+#   再乘 2 反而让 planes[1].offset 与 linesize 全部错位：10bit 零拷贝偏蓝、拷回 imgutils.c
+#   断言/段错误（即当年 10bit 蓝屏的根因）。撤销后零拷贝导出帧与软解逐字节一致，保持上游原样。
+#   结论实测于 RK3588 vendor 6.1 + MPP ca9b2db9；换 SoC/内核需重验。
 
 cd "$SRC/mpv" && git checkout "$MPV_TAG" 2>/dev/null
 log "应用 rkmpp 后端补丁"
@@ -303,8 +296,7 @@ media_cache_key() {
           printf 'di=%s\nmpp=%s\nrga=%s\nff=%s\nmpv=%s\nplb=%s\n' \
             "$(_sha libdisplay-info)" "$(_sha mpp)" "$(_sha rkrga)" \
             "$(_sha ffmpeg-rockchip)" "$(_sha mpv)" "$(_sha libplacebo)"
-          sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" \
-                    "$HERE/ffmpeg-rockchip-10bit-pitch.patch" 2>/dev/null
+          sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" 2>/dev/null
           printf 'ff_conf=%s\nmpv_conf=%s\nmedia_only=%s\n' "$FF_CONF" "$MPV_CONF" "$MEDIA_ONLY"
           printf 'gcc=%s\nglibc=%s\nlibdrm=%s\n' \
             "$(cr 'gcc --version | head -1')" "$(cr 'ldd --version | head -1')" "$(cr 'pkg-config --modversion libdrm')"
@@ -415,7 +407,7 @@ info "MPP=$(cr 'pkg-config --modversion rockchip_mpp')"
   || die "rkrga 编译失败"
 info "RGA=$(cr 'pkg-config --modversion librga')"
 
-# 3.4 ffmpeg-rockchip（隔离到 FFMPEG_LIBDIR；10-bit pitch 补丁已上提到查缓存之前）
+# 3.4 ffmpeg-rockchip（隔离到 FFMPEG_LIBDIR；10-bit pitch 补丁已于 2026-12-30 撤销）
 ( cd "$SRC/ffmpeg-rockchip"
   cr "export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/local/share/pkgconfig:\$PKG_CONFIG_PATH; \
       cd /opt/rk-src/ffmpeg-rockchip && ./configure $FF_CONF && make -j\$(nproc) && make install" ) \
@@ -980,12 +972,12 @@ info "集成后 rootfs: $(du -sh "$R" | cut -f1)"
 if [ "$MEDIA_ONLY" = 1 ]; then
   log "无桌面媒体栈集成完成（media-only）"
   info "模式: headless / mpv 后端: drm / 播放器入口: /usr/local/bin/mpv-auto（KMS 直控 + rkmpp）"
-  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / pitch 补丁已入链"
+  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / 10bit 零拷贝（无 pitch 补丁）"
 else
   log "桌面集成安装完成"
   _KIOSK_TAG=""
   [ "$KIOSK" = "1" ] && _KIOSK_TAG=" / kiosk=开"
   info "桌面环境: X11 → UKUI / autologin: $ADMIN_USER / 会话: ${DEF_SESSION:-无}$_KIOSK_TAG"
   info "mpv 后端: x11egl + drm（rkmpp 硬解，wayland 已移除）"
-  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / pitch 补丁已入链"
+  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / 10bit 零拷贝（无 pitch 补丁）"
 fi
