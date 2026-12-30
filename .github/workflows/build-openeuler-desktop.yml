@@ -402,7 +402,7 @@ jobs:
           xz -dc ${BOARD}-desktop-*.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
           \`\`\`
           上电后显示器直接进 UKUI 桌面（\`${ADMIN_USER:-iot}\` 自动登录）。mpv 双后端（x11egl/drm），rkmpp 硬解零拷贝。
-          首启会被要求改 \`${ADMIN_USER:-iot}\` 口令（当前 openeuler，弱口令）；root 同。根分区首启自动扩到整盘（\`firstboot-growfs.service\`）。
+          \`${ADMIN_USER:-iot}\` 可直接登录（口令 openeuler，已取消首登强制改密）；root 同。默认弱口令，上板后请尽快 \`passwd\` 改密。根分区首启自动扩到整盘（\`firstboot-growfs.service\`）。
           板子无 RTC/RTC 掉电重启归 1970：开机自动校时（\`boot-time-sync.service\`），排查看 \`journalctl -u boot-time-sync\` 与 \`date\`。
           播放 \`mpv-auto <片源>\` 自动选后端（UKUI 会话内走 x11egl，无桌面时降级到 KMS/DRM）。"
           fi
