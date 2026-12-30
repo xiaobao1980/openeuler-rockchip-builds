@@ -134,6 +134,8 @@ gh release create boot-h96-m9-6.1.172 out/boot-h96-m9-6.1.172.tar.zst*
 gh workflow run build-openeuler.yml -f boards=h96-m9 -f selinux=disabled
 ```
 
+> **媒体栈来源**：镜像里的 rkmpp 播放栈（mpp / rga / ffmpeg-rockchip 9.1 / mpv）由 `integrate-desktop.sh` 在构建期 chroot 编译、直接烘进 rootfs，并由 `verify-image.sh` 断言。**姊妹仓 [`rkmpp-deb-scaffold`](https://github.com/xiaobao1980/rkmpp-deb-scaffold) 的 `rk-hwaccel-local-*.tar.gz` 不用于出镜像**——那是板侧后装 / 跨发行版加装包（`install.sh` 依赖运行态 systemd/udev）。已出货不想重刷的板子可用它热修；二者同源但用途不同，别混用。
+
 ### 3. 烧写
 
 ```bash
