@@ -269,8 +269,11 @@ git apply "$HERE/vd_lavc-rkmpp-drm.patch" 2>/tmp/vd-patch.err || patch -p1 --for
 # --- 产物级断言（命中/现编两条路共用，这是缓存可信的地基）--------------------
 media_stack_verify() {
   local out plb
-  out=$(cr "/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null | head -1") || { warn "ffmpeg 不可执行"; return 1; }
-  printf '%s' "$out" | grep -q "libavcodec 63\." || { warn "ffmpeg 产物 libavcodec 非 63（9.1 钉版）：$out"; return 1; }
+  # 取完整 -version：命令非零=ffmpeg 不可执行；libavcodec 版本在库版本行（非首行），
+  # 且 ffmpeg 按列对齐成 "libavcodec     63. 24.100"，须用 [[:space:]]+ 匹配。
+  out=$(cr "/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null") || { warn "ffmpeg 不可执行"; return 1; }
+  printf '%s\n' "$out" | grep -Eq 'libavcodec[[:space:]]+63\.' \
+    || { warn "ffmpeg 产物 libavcodec 非 63（9.1 钉版）：$(printf '%s\n' "$out" | head -1)"; return 1; }
   cr "/usr/local/bin/ffmpeg -hide_banner -buildconf 2>/dev/null | grep -q enable-rkmpp" \
     || { warn "ffmpeg buildconf 里没有 --enable-rkmpp"; return 1; }
   cr "/usr/local/bin/mpv --hwdec=help 2>/dev/null | grep -q rkmpp" \
