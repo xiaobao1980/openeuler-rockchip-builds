@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # ============================================================================
-# 集成安装：把 X11(UKUI) + Wayland(labwc) 双桌面 + rkmpp 媒体栈烘焙进「离线 rootfs」
+# 集成安装：把 X11(UKUI) 单桌面 + rkmpp 媒体栈烘焙进「离线 rootfs」
 #
 # 与 integrate-iot.sh 同接口：
-#   sudo bash integrate-desktop.sh <rootfs目录> [--flavor=both|x11|wayland] [--mpv-x11=1] [--admin-user=iot] [--kiosk=0|1] [--kiosk-video=<文件>]
+#   sudo bash integrate-desktop.sh <rootfs目录> [--mpv-x11=1] [--admin-user=iot] [--kiosk=0|1] [--kiosk-video=<文件>]
 #   sudo bash integrate-desktop.sh <rootfs目录> --media-only=1        # 无桌面：只烘焙 rkmpp 媒体栈 + mpv-auto(KMS 直控)
 #
 # 设计要点：
 #   ① 由 build-image.sh 在 chroot 已挂载的前提下调用；本脚本再做幂等挂载 + resolv 修复
 #   ② git clone 在宿主机跑（runner 网络更稳），编译（meson/ninja/cmake）在 chroot 内跑
 #   ③ mpv 补丁在宿主机对 $R/opt/rk-src/mpv 打（chroot 内看不到仓库 scripts/ 路径）
-#   ④ wayland-protocols 源码升级到 1.50 → mpv wayland 后端自动开启；mpv 已 -Dx11=enabled
-#      → 最终 mpv 三后端（drm + x11egl + wayland）全开，rkmpp 硬解零拷贝
-#   ⑤ lightdm 统一显示管理器：autologin-user=<admin> 进选定会话（both 默认 labwc/Wayland）
-#   ⑥ --media-only=1（或 MEDIA_ONLY=1）：桌面/无桌面共用同一份媒体栈源码与补丁，
-#      media-only 跳过 Wayland 栈/UKUI/lightdm/seatd/graphical.target/kiosk，
+#   ④ 桌面环境只保留 X11 → UKUI（openEuler 官方源 dnf install ukui）。Wayland 合成器栈
+#      （labwc/wlroots/seatd/foot）已整体移除：openEuler 24.03 仓库无 wlroots，且无成熟
+#      的 Wayland 完整桌面可用，自编一套只换来「合成器 + 终端」，收益不抵维护成本。
+#   ⑤ mpv 后端：桌面 x11egl + drm 双后端（-Dwayland=disabled），rkmpp 硬解零拷贝
+#   ⑥ lightdm 统一显示管理器：autologin-user=<admin> 直接进 UKUI(X11) 会话
+#   ⑦ --media-only=1（或 MEDIA_ONLY=1）：桌面/无桌面共用同一份媒体栈源码与补丁，
+#      media-only 跳过 UKUI/lightdm/graphical.target/kiosk，
 #      只留 libplacebo/mpp/rga/ffmpeg-rockchip(锁 9.1, pitch 补丁)/mpv + mpv-auto 的 KMS 后端链。
-#      libdisplay-info 是 mpv drm VO 硬依赖，故从 wayland 条件块移出、两种模式都编译。
+#      libdisplay-info 是 mpv drm VO 硬依赖（解析 EDID），两种模式都编译。
 #
 # 前置：openEuler aarch64 rootfs、arm runner（chroot 原生编译）、root、网络
 # ============================================================================
@@ -25,7 +27,6 @@ set -euo pipefail
 R="${1:?用法: $0 <rootfs目录> [选项]}"
 shift || true
 
-FLAVOR="${DESKTOP_FLAVOR:-both}"
 MPV_X11="${MPV_X11:-1}"
 ADMIN_USER="${ADMIN_USER:-iot}"
 KIOSK="${KIOSK:-0}"
@@ -33,7 +34,7 @@ KIOSK_VIDEO="${KIOSK_VIDEO:-}"
 MEDIA_ONLY="${MEDIA_ONLY:-0}"
 for a in "$@"; do
   case "$a" in
-    --flavor=*)       FLAVOR="${a#*=}" ;;
+    --flavor=*)       : ;;   # 已弃用：桌面环境固定 X11→UKUI，忽略 flavor 参数（兼容旧调用）
     --mpv-x11=*)      MPV_X11="${a#*=}" ;;
     --admin-user=*)   ADMIN_USER="${a#*=}" ;;
     --kiosk=*)        KIOSK="${a#*=}" ;;
@@ -43,11 +44,14 @@ for a in "$@"; do
   esac
 done
 
+# DESKTOP=1 表示烘焙 X11(UKUI) 桌面；media-only 置 0（headless，只留媒体栈）
+DESKTOP=1
+
 # media-only：无桌面(headless) 镜像只烘焙媒体栈 + mpv-auto(KMS 直控)，与桌面共用同一份源码和补丁。
-# 强制关掉桌面相关开关（FLAVOR/X11/KIOSK），避免后续 want() 或 lightdm 段误启用桌面组件。
+# 强制关掉桌面相关开关（DESKTOP/MPV_X11/KIOSK），避免后续 lightdm 段误启用桌面组件。
 case "$MEDIA_ONLY" in 1|true|yes|on|TRUE) MEDIA_ONLY=1 ;; *) MEDIA_ONLY=0 ;; esac
 if [ "$MEDIA_ONLY" = 1 ]; then
-  FLAVOR=none
+  DESKTOP=0
   MPV_X11=0
   KIOSK=0
   KIOSK_VIDEO=""
@@ -61,16 +65,9 @@ log()  { printf '\n\033[1;35m[DESKTOP] %s\033[0m\n' "$*"; }
 info() { printf '      %s\n' "$*"; }
 warn() { printf '\033[1;33m[DESKTOP-WARN] %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31m[DESKTOP-ERR] %s\033[0m\n' "$*" >&2; exit 1; }
-want() { case ",$FLAVOR," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 # 规范化 KIOSK 为 1/0（兼容工作流传入的 true/false/yes/on）
 case "$KIOSK" in 1|true|yes|on|TRUE) KIOSK=1 ;; *) KIOSK=0 ;; esac
-
-# kiosk 展示模式隐含需要 wayland(labwc)：flavor 不含 wayland 时自动升为 both
-if [ "$KIOSK" = "1" ] && ! want wayland && ! want both; then
-  warn "kiosk 需要 wayland(labwc)，已将 flavor 由 $FLAVOR 自动升为 both"
-  FLAVOR=both
-fi
 
 [ "$(id -u)" = 0 ] || die "需要 root（要 chroot + mount）"
 [ -d "$R/etc" ] || die "$R 不像 rootfs"
@@ -104,8 +101,8 @@ cleanup() {
 trap cleanup EXIT
 
 # chroot 内执行编译/安装命令。
-# PKG_CONFIG_PATH 里 /usr/local/share/pkgconfig 必须有：wayland-protocols 的 .pc 装在这里
-# （datadir/pkgconfig），漏掉会搜到系统自带的 1.33，而 labwc 0.9.0 要求 >=1.39 且无 wrap 兜底。
+# PKG_CONFIG_PATH 里 /usr/local/share/pkgconfig 必须有：源码编译组件（libplacebo 等）
+# 的 .pc 装在这里，漏掉会搜到系统自带的旧版本。
 cr() {
   chroot "$R" /usr/bin/env -i \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
@@ -128,7 +125,11 @@ dnf_install_loose() {
 }
 
 log "目标系统: $(grep -E '^(PRETTY_NAME)=' "$R/etc/os-release" | cut -d= -f2- | tr -d '\"')"
-log "桌面组合: $FLAVOR（autologin 用户: $ADMIN_USER）"
+if [ "$DESKTOP" = 1 ]; then
+  log "桌面环境: X11 → UKUI（autologin 用户: $ADMIN_USER）"
+else
+  log "模式: media-only（无桌面 headless）"
+fi
 
 # ---------------------------------------------------------------------------
 # 前置：dnf 源修复（必须先于任何 dnf install，桌面与 --media-only 两条路径都走）
@@ -140,7 +141,7 @@ log "桌面组合: $FLAVOR（autologin 用户: $ADMIN_USER）"
 dnf_repair_sources || die "dnf 源修复失败，基础依赖必然装不上，提前中止"
 
 # ---------------------------------------------------------------------------
-# 0. 基础依赖（合并：UKUI/lightdm/mesa/X11/Wayland 编译链/媒体栈编译链）
+# 0. 基础依赖（合并：UKUI/lightdm/mesa/X11 编译链/媒体栈编译链）
 # ---------------------------------------------------------------------------
 log "安装基础依赖（dnf）"
 DNFC="dnf -y --setopt=install_weak_deps=False --setopt=timeout=30 --setopt=retries=2"
@@ -152,21 +153,21 @@ cr "$DNFC install tar xz git curl ca-certificates shadow util-linux hostname fin
   || { tail -30 /tmp/desktop-dnf-tools.log >&2; die "基础构建工具链安装失败（meson/ninja/cmake/bison 缺失），桌面集成中止"; }
 
 # 开发库与运行时：逐个安装、容忍缺失（避免整笔 dnf 因个别包名不存在而全部中止）。
-# 注意：seatd/libseat-devel 在 openEuler 不存在（本就源码编译），libudev 头由 systemd-devel 提供，均不列入。
+# libudev 头由 systemd-devel 提供。Wayland 合成器栈已移除，不再装 wayland-protocols-devel
+# 与 Xwayland（mpv -Dwayland=disabled，桌面走 X11；libxkbcommon 仍留，UKUI/X11 输入需要）。
 dnf_install_loose \
   libdrm-devel expat-devel libffi-devel \
   libX11-devel libXext-devel libXrandr-devel libXv-devel libxcb-devel \
   xcb-util-wm-devel xcb-util-renderutil-devel xcb-util-keysyms-devel xcb-util-image-devel xcb-util-cursor-devel \
-  wayland-devel wayland-protocols-devel libxkbcommon-devel libxkbcommon \
+  libxkbcommon-devel libxkbcommon \
   libinput-devel pixman-devel libxml2-devel cairo-devel pango-devel glib2-devel \
   freetype-devel fontconfig-devel mesa-libGL-devel mesa-libEGL-devel mesa-libgbm-devel \
   libass-devel uchardet-devel lua-devel x264-devel x265-devel libdav1d-devel gnutls-devel \
   alsa-lib-devel libXScrnSaver-devel libXpresent-devel libXfixes-devel \
-  systemd-devel hwdata \
-  xorg-x11-server-Xwayland xorg-x11-server-Xwayland-devel xterm
+  systemd-devel hwdata xterm
 
 # 中文字体：最小 rootfs 无任何 :lang=zh 字体（实测 fc-list :lang=zh = 0），
-# Kodi/mpv OSD、UKUI/labwc 桌面与文件名中文都会显示成方框。
+# Kodi/mpv OSD、UKUI 桌面与文件名中文都会显示成方框。
 # google-noto-cjk-fonts 覆盖简/繁/日/韩，为 openEuler OE-OS 源稳定包；
 # cjkuni-ukai-fonts（楷体）作补充，两者均走 dnf_install_loose 容忍缺包。
 log "安装中文字体"
@@ -196,42 +197,9 @@ git_clone_retry() {
   done
   die "所有源/重试均失败: $*"
 }
-# 钉死的 Wayland 栈版本：labwc 0.9.0 只要 libinput>=1.14（openEuler 24.03 自带 1.24.0），
-# 且硬性依赖 wlroots-0.19；较新 labwc(>=0.9.8 / 0.20.x) 要 wlroots-0.20 + libinput>=1.26，
-# 与本镜像源不兼容。版本号跳跃（0.9.x→0.20.x）+ 自动选 latest 会选错，故显式钉死。
-WLR_TAG="0.19.0"
-LAB_TAG="0.9.0"
-
-# 校验源码确实落在指定标签，防止浅克隆未带标签时静默编译 master（曾连错 3 轮 CI 才定位）。
-assert_src_tag() {
-  local d="$1" want="$2" got
-  got="$(git -C "$d" describe --tags --exact-match 2>/dev/null || true)"
-  [ "$got" = "$want" ] || die "源码版本校验失败：$d 期望 $want，实际 ${got:-无标签/HEAD}（clone 未落在钉死标签，会误编 master）"
-  log "源码版本校验 OK: $(basename "$d")=$got"
-}
-
 # ---- libdisplay-info 源码（始终：mpv 的 drm VO 硬依赖 EDID 解析，桌面/无桌面都要） ----
-mkdir -p "$SRC/wayland-src"
 git_clone_retry ""         "$SRC/libdisplay-info" \
   https://gitlab.freedesktop.org/emersion/libdisplay-info.git https://github.com/emersion/libdisplay-info.git
-
-# ---- Wayland 栈源码（both / wayland） ----
-if want wayland || want both; then
-  git_clone_retry ""         "$SRC/wayland-src/wayland-protocols" \
-    https://gitlab.freedesktop.org/wayland/wayland-protocols.git https://github.com/wayland-project/wayland-protocols.git
-  git_clone_retry ""         "$SRC/wayland-src/libxkbcommon" https://github.com/xkbcommon/libxkbcommon.git
-  git_clone_retry ""         "$SRC/wayland-src/seatd" https://github.com/kennylevinsen/seatd.git
-  # 关键：--depth=1 浅克隆不带任何标签，事后 git checkout <tag> 必然失败且被静默吞掉，
-  # 会一直编译仓库 master。必须用 -b <tag> 让 clone 直接落在钉死版本（第一个参数即 -b 值）。
-  # 注意 github 镜像 swaywm/wlroots 标签只到 0.14.1，故 wlroots 首选 gitlab（有 0.19.0）。
-  git_clone_retry "$WLR_TAG" "$SRC/wayland-src/wlroots" \
-    https://gitlab.freedesktop.org/wlroots/wlroots.git https://github.com/swaywm/wlroots.git
-  git_clone_retry "$LAB_TAG" "$SRC/wayland-src/labwc" https://github.com/labwc/labwc.git
-  # foot 终端（尽力而为）
-  git_clone_retry ""         "$SRC/wayland-src/tllist" https://github.com/aitzkora/tllist.git https://codeberg.org/dnkl/tllist.git || true
-  git_clone_retry ""         "$SRC/wayland-src/fcft" https://github.com/aitzkora/fcft.git https://codeberg.org/dnkl/fcft.git || true
-  git_clone_retry ""         "$SRC/wayland-src/foot" https://codeberg.org/dnkl/foot.git https://github.com/dnkl/foot.git || true
-fi
 
 # ---- 媒体栈源码（始终，桌面 + 无桌面共用） ----
 MPV_TAG=v0.41.0
@@ -243,102 +211,11 @@ git_clone_retry jellyfin-mpp "$SRC/mpp" https://github.com/nyanmisaka/mpp.git ht
 git_clone_retry jellyfin-rga "$SRC/rkrga" https://github.com/nyanmisaka/rk-mirrors.git https://gitee.com/nyanmisaka/rga.git
 git_clone_retry "$FFMPEG_TAG" "$SRC/ffmpeg-rockchip" \
   https://github.com/nyanmisaka/ffmpeg-rockchip.git https://gitee.com/nyanmisaka/ffmpeg-rockchip.git
-# 版本校验：-b 分支名不会带 tag，assert_src_tag 不适用；直接核对 libavcodec major=63。
+# 版本校验：-b 分支名不会带 tag，git describe 判不了；直接核对 libavcodec major=63。
 FF_MAJ="$(sed -n 's/^#define[[:space:]]*LIBAVCODEC_VERSION_MAJOR[[:space:]]*//p' "$SRC/ffmpeg-rockchip/libavcodec/version_major.h" 2>/dev/null | head -1 | tr -d '[:space:]')"
 [ "$FF_MAJ" = "63" ] || die "ffmpeg-rockchip 版本校验失败：期望 libavcodec 63（9.1），实际 ${FF_MAJ:-未找到}（clone 未落在 $FFMPEG_TAG？）"
 log "ffmpeg-rockchip 版本校验 OK: tag=$FFMPEG_TAG / libavcodec=$FF_MAJ"
 git_clone_retry "$MPV_TAG" "$SRC/mpv" https://github.com/mpv-player/mpv.git
-
-# ---------------------------------------------------------------------------
-# 2. 编译 Wayland 栈（chroot 内）
-# ---------------------------------------------------------------------------
-if want wayland || want both; then
-  log "== 编译 Wayland 栈（wayland-protocols/libxkbcommon/seatd/wlroots/labwc）=="
-  # 开发库已由上方 dnf_install_loose 逐个安装（含 libinput-devel 等必需项），此处不再重复 dnf
-  # 编译前强制校验钉死版本：一旦 clone 落在错版本（浅克隆曾静默编 master）立即中止，
-  # 不再让 meson 走 wrap 拉到不兼容的 wlroots/libinput 版本，浪费十几分钟才发现。
-  assert_src_tag "$SRC/wayland-src/wlroots" "$WLR_TAG"
-  assert_src_tag "$SRC/wayland-src/labwc"  "$LAB_TAG"
-
-  # 注册 /usr/local/lib64 到动态链接器（libwlroots-0.19.so 等装这里）
-  if ! cr "grep -q '/usr/local/lib64' /etc/ld.so.conf.d/*.conf 2>/dev/null"; then
-    cr "echo '/usr/local/lib64' > /etc/ld.so.conf.d/usrlocal-lib64.conf && ldconfig"
-  fi
-
-  # 2.1~2.4 / 2.7 说明：这些库用 clone 下来的默认分支即可（无版本配对约束），
-  # 不再写 git checkout "$(latest_tag ...)" —— --depth=1 浅克隆不带标签，那句必然
-  # 失败且被 2>/dev/null 吞掉，是误导性的死代码。真正需要钉版本的 wlroots/labwc
-  # 已由 clone 阶段 -b <tag> 落地并断言。
-  # 2.1 wayland-protocols（1.50，装到 /usr/local/share/pkgconfig，labwc 0.9.0 要求 >=1.39）
-  ( cr "cd /opt/rk-src/wayland-src/wayland-protocols && rm -rf build && meson setup build --prefix=/usr/local -Dtests=false --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) \
-    || die "wayland-protocols 编译失败"
-  WP_VER="$(cr 'pkg-config --modversion wayland-protocols' 2>/dev/null | tail -1)"
-  info "wayland-protocols=$WP_VER"
-  # labwc 0.9.0 要求 >=1.39，且 0.9.0 无 wayland-protocols.wrap 兜底。若这里仍是系统
-  # 自带的 1.33，说明 /usr/local/share/pkgconfig 未生效，立即中止（别拖到 labwc 才报错）。
-  case "$WP_VER" in
-    1.[4-9][0-9]*|[2-9]*) : ;;                 # >=1.40 放行
-    1.39*) : ;;                                # 1.39 恰好满足
-    *) die "wayland-protocols 版本过低：$WP_VER（labwc 0.9.0 要求 >=1.39），检查 /usr/local/share/pkgconfig 是否生效" ;;
-  esac
-
-  # 2.2 libxkbcommon（X11 + Wayland 都开：/usr/local/lib 优先级高于 /usr/lib64，
-  #     本地库会覆盖系统库，故须同时支持 X11（UKUI 走 X11 需要 libxkbcommon-x11）与 Wayland（labwc））
-  ( cr "cd /opt/rk-src/wayland-src/libxkbcommon && rm -rf build && meson setup build --prefix=/usr/local -Denable-x11=true -Denable-wayland=true -Denable-docs=false --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) \
-    || die "libxkbcommon 编译失败"
-  info "libxkbcommon=$(cr 'pkg-config --modversion xkbcommon')"
-
-  # 2.3 libdisplay-info 已移到媒体栈段（mpv drm VO 硬依赖，无桌面也要编）
-
-  # 2.4 seatd (libseat)
-  ( cr "cd /opt/rk-src/wayland-src/seatd && rm -rf build && meson setup build --prefix=/usr/local -Dman-pages=disabled -Dexamples=disabled --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) \
-    || die "seatd 编译失败"
-
-  # 2.5 wlroots（wrap 拉子项目；新版 GCC 对 etnaviv 的 -Werror=strict-aliasing 过敏 → 关 werror）
-  # 版本由 clone 阶段 -b "$WLR_TAG" 落在 0.19.0，并已在编译段开头 assert_src_tag 校验。
-  # .pc 名是 wlroots-0.19（versioned_name），不是 wlroots，故下面查询须带版本后缀。
-  ( cr "cd /opt/rk-src/wayland-src/wlroots && rm -rf build && meson setup build --prefix=/usr/local --wrap-mode=default -Dlibdrm:werror=false -Dlibliftoff:werror=false -Dexamples=false -Dxwayland=enabled --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) \
-    || die "wlroots 编译失败($WLR_TAG)"
-  info "wlroots-0.19=$(cr 'pkg-config --modversion wlroots-0.19')"
-
-  # 2.6 labwc —— 版本由 clone 阶段 -b "$LAB_TAG" 落在 0.9.0，开头已 assert_src_tag 校验。
-  # -Dicon=disabled：0.9.0 的 icon 选项是 required，开启会经 libsfdo.wrap 去 clone 子项目；
-  #   关掉后 libsfdo 依赖变可选，避免联网拉源码引入不确定性（极简合成器也不需要窗口图标）。
-  # --wrap-mode=nofallback：wlroots 已装到 /usr/local，强制走系统依赖，杜绝再 clone
-  #   wlroots.wrap 拉到 0.20 分支这类版本错配（曾导致 libinput>=1.26 报错）。
-  ( cr "cd /opt/rk-src/wayland-src/labwc && rm -rf build && meson setup build --prefix=/usr/local --wrap-mode=nofallback -Dicon=disabled --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) \
-    || die "labwc 编译失败($LAB_TAG)"
-  info "labwc=$(cr '/usr/local/bin/labwc --version 2>/dev/null | head -1')"
-
-  # 2.7 foot 终端（尽力而为）
-  if [ -d "$SRC/wayland-src/foot" ]; then
-    ( cr "cd /opt/rk-src/wayland-src/tllist && rm -rf build && meson setup build --prefix=/usr/local --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) 2>/dev/null || warn "tllist 失败"
-    ( cr "cd /opt/rk-src/wayland-src/fcft && rm -rf build && meson setup build --prefix=/usr/local -Ddocs=disabled --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) 2>/dev/null || warn "fcft 失败"
-    ( cr "cd /opt/rk-src/wayland-src/foot && rm -rf build && meson setup build --prefix=/usr/local -Ddocs=disabled --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) 2>/dev/null && info "foot 已装" || warn "foot 未装成（非致命，xterm via Xwayland 兜底）"
-  fi
-
-  # 2.8 XKB 软链修复（防 labwc 段错误 SIGSEGV/exit 139）：自编译 libxkbcommon 默认找
-  #      /usr/local/share/X11/xkb（空目录），发行版数据在 /usr/share/X11/xkb
-  if [ ! -e "$R/usr/local/share/X11/xkb/rules/evdev" ] && [ -e "$R/usr/share/X11/xkb/rules/evdev" ]; then
-    rm -rf "$R/usr/local/share/X11/xkb"
-    mkdir -p "$R/usr/local/share/X11"
-    ln -sfn /usr/share/X11/xkb "$R/usr/local/share/X11/xkb"
-    cr "ldconfig"
-    info "XKB 软链已建（防 labwc 段错误）"
-  fi
-
-  # 2.9 写 labwc 的 Wayland 会话文件（让 lightdm 能列 Wayland 会话）
-  mkdir -p "$R/usr/share/wayland-sessions"
-  cat > "$R/usr/share/wayland-sessions/labwc.desktop" <<'EOF'
-[Desktop Entry]
-Name=labwc
-Comment=labwc Wayland compositor (RK35xx, rkmpp)
-Exec=labwc
-Type=Application
-EOF
-  chmod 644 "$R/usr/share/wayland-sessions/labwc.desktop"
-  info "已写 /usr/share/wayland-sessions/labwc.desktop"
-fi
 
 # ---------------------------------------------------------------------------
 # 3. 编译 rkmpp 媒体栈（chroot 内；补丁在宿主对源码打）
@@ -354,16 +231,9 @@ fi
 log "== 编译 rkmpp 媒体栈（libdisplay-info/libplacebo/mpp/rga/ffmpeg-rockchip/mpv）=="
 FFMPEG_LIBDIR=/usr/local/lib/ffmpeg-rkmpp
 
-# --- mpv 后端开关（从 3.6 上提：缓存键与编译命令必须共用同一份参数定义）------
-WP_VER="$(cr 'pkg-config --modversion wayland-protocols 2>/dev/null')"
-[ -z "$WP_VER" ] && WP_VER=0
-WL_BUILD=enabled
-if [ "$MEDIA_ONLY" = 1 ]; then
-  WL_BUILD=disabled
-elif [ "$(printf '%s\n' 1.34 "$WP_VER" | sort -V | head -1)" != "1.34" ]; then
-  WL_BUILD=disabled
-  warn "wayland-protocols=$WP_VER < 1.34，mpv wayland 后端关闭（应已升级到 1.50，若到此告警请查编译）"
-fi
+# --- mpv 后端开关（缓存键与编译命令共用同一份参数定义）------
+# Wayland 合成器栈已移除，mpv 一律 -Dwayland=disabled；桌面 x11egl + drm 双后端，
+# media-only 仅 drm（x11 关，供 mpv-auto 的 KMS 链使用）。
 _X11=""
 [ "${MPV_X11:-1}" = "1" ] && _X11="-Dx11=enabled -Dgl-x11=enabled -Degl-x11=enabled"
 [ "$MEDIA_ONLY" = 1 ] && info "media-only：mpv 仅 drm 后端（x11/wayland 关闭），供 mpv-auto 的 KMS 链使用"
@@ -374,7 +244,7 @@ FF_CONF="--prefix=/usr/local --libdir=$FFMPEG_LIBDIR --enable-gpl --enable-versi
 --extra-cflags='-I/usr/local/include' \
 --extra-ldflags='-L/usr/local/lib -L/usr/local/lib64 -Wl,-rpath,$FFMPEG_LIBDIR' \
 --disable-doc --disable-debug --disable-ffplay"
-MPV_CONF="--prefix=/usr/local --buildtype=release $_X11 -Ddrm=enabled -Dwayland=$WL_BUILD \
+MPV_CONF="--prefix=/usr/local --buildtype=release $_X11 -Ddrm=enabled -Dwayland=disabled \
 -Dalsa=enabled -Dgpl=true -Dlibmpv=true -Dlua=disabled"
 
 # --- 源码级门（补丁 + 上游改版拦截）：命中与否都先跑 --------------------------
@@ -553,8 +423,8 @@ info "RGA=$(cr 'pkg-config --modversion librga')"
 cr "echo $FFMPEG_LIBDIR > /etc/ld.so.conf.d/99-ffmpeg-rockchip.conf && ldconfig"
 info "ffmpeg=$(cr '/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null | head -1')"
 
-# 3.5 mpv 编译（桌面：x11+drm+wayland 三后端；无桌面 media-only：仅 drm，避免链到未编译的桌面库）
-#     补丁与后端开关（WP_VER/WL_BUILD/_X11）均已上提：补丁在查缓存门前，开关供键与命令共用
+# 3.5 mpv 编译（桌面：x11egl + drm 双后端，wayland 关；无桌面 media-only：仅 drm）
+#     补丁与后端开关（MPV_CONF/_X11）均已上提：补丁在查缓存门前，开关供键与命令共用
 ( cd "$SRC/mpv"
   cr "export PKG_CONFIG_PATH=$FFMPEG_LIBDIR/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:/usr/local/lib64/pkgconfig:\$PKG_CONFIG_PATH; \
       export LDFLAGS='-Wl,-rpath,/usr/local/lib -Wl,-rpath,/usr/local/lib64'; \
@@ -583,9 +453,9 @@ if [ "$MC_HIT" != 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4. 桌面环境：UKUI(X11)（both / x11）
+# 4. 桌面环境：UKUI(X11)
 # ---------------------------------------------------------------------------
-if want x11 || want both; then
+if [ "$DESKTOP" = 1 ]; then
   log "安装 UKUI 桌面（X11）"
   cr "$DNFC install ukui" >/tmp/desktop-ukui.log 2>&1 \
     || { tail -20 /tmp/desktop-ukui.log >&2; die "UKUI 安装失败"; }
@@ -600,10 +470,8 @@ log "安装并配置 lightdm（autologin -> $ADMIN_USER）"
 cr "$DNFC install lightdm" >/tmp/desktop-lightdm.log 2>&1 \
   || { tail -20 /tmp/desktop-lightdm.log >&2; die "lightdm 安装失败"; }
 
-# 默认会话：both/wayland -> labwc(Wayland)；x11 -> ukui(X11)
-DEF_SESSION=labwc
-want x11 && ! want both && DEF_SESSION=ukui
-[ "$KIOSK" = "1" ] && DEF_SESSION=labwc
+# 桌面环境只保留 X11 → UKUI，默认会话恒为 ukui（kiosk 亦走 UKUI + XDG autostart）
+DEF_SESSION=ukui
 
 mkdir -p "$R/etc/lightdm/lightdm.conf.d"
 cat > "$R/etc/lightdm/lightdm.conf.d/10-autologin.conf" <<EOF
@@ -617,7 +485,7 @@ info "lightdm autologin -> $ADMIN_USER / session=$DEF_SESSION"
 fi
 
 # X11（UKUI）显示配置：modesetting + glamor（走 panfrost GLES）
-if want x11 || want both; then
+if [ "$DESKTOP" = 1 ]; then
   mkdir -p "$R/etc/X11/xorg.conf.d"
   cat > "$R/etc/X11/xorg.conf.d/99-rockchip.conf" <<'EOF'
 Section "Device"
@@ -630,34 +498,12 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# 6. seatd（labwc/Wayland 需要）：装 + admin 入 seat 组 + 启用
-# ---------------------------------------------------------------------------
-if want wayland || want both; then
-  log "配置 seatd"
-  getent group seat >/dev/null 2>&1 || cr "groupadd -r seat"
-  if id -u "$ADMIN_USER" >/dev/null 2>&1; then
-    cr "usermod -aG seat $ADMIN_USER"
-    info "$ADMIN_USER 已入 seat 组"
-  else
-    warn "用户 $ADMIN_USER 不存在（可能首启才建），跳过入组；请确认 ADMIN_USER 与 build-image.sh 一致"
-  fi
-  # 启用 seatd.service（建 wants 软链，chroot 内 systemctl enable 不可靠）
-  mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
-  if [ -f "$R/usr/lib/systemd/system/seatd.service" ]; then
-    ln -sf /usr/lib/systemd/system/seatd.service "$R/etc/systemd/system/multi-user.target.wants/seatd.service"
-    info "seatd.service 已启用"
-  else
-    warn "找不到 seatd.service，labwc 可能需 logind 后端（seatd 未启用）"
-  fi
-fi
-
-# ---------------------------------------------------------------------------
 # 7. mpv 运行时配置 + mpv-auto（后端链：真判活 + 失败逐级降级）
 # ---------------------------------------------------------------------------
 log "写 mpv.conf / udev / mpv-auto"
 mkdir -p "$R/etc/mpv"
 cat > "$R/etc/mpv/mpv.conf" <<'EOF'
-# RK35xx RKMPP 硬件加速配置（X11 / Wayland / DRM headless 通用）
+# RK35xx RKMPP 硬件加速配置（X11 / DRM headless 通用）
 hwdec=rkmpp
 hwdec-codecs=all
 vo=gpu
@@ -692,13 +538,10 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/mpv-auto.XXXXXX")"
 trap 'rm -f "$LOG"' EXIT
 say() { printf 'mpv-auto: %s\n' "$*" >&2; }
 
-BACKENDS="wl-copy wl-zero wl-soft x11-copy x11-zero x11-soft kms-zero kms-copy kms-rga soft-drm"
+BACKENDS="x11-copy x11-zero x11-soft kms-zero kms-copy kms-rga soft-drm"
 spec() {
   case "$1" in
-    # 会话态：合成器已占 DRM master，只能在会话内选解码路径
-    wl-copy)   echo "--gpu-context=wayland --hwdec=rkmpp-copy" ;;
-    wl-zero)   echo "--gpu-context=wayland --hwdec=rkmpp" ;;
-    wl-soft)   echo "--gpu-context=wayland --hwdec=no" ;;
+    # X11 会话态（UKUI）：X server 已占 DRM master，只能在会话内选解码路径
     x11-copy)  echo "--gpu-context=x11egl --hwdec=rkmpp-copy" ;;
     x11-zero)  echo "--gpu-context=x11egl --hwdec=rkmpp" ;;
     x11-soft)  echo "--gpu-context=x11egl --hwdec=no" ;;
@@ -720,14 +563,7 @@ for a in "$@"; do
 done
 
 chain=()
-if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-  sock="${WAYLAND_DISPLAY#unix:}"
-  # wl-copy 排在零拷贝前：mutter 与 rkvdec 的 dmabuf 互操作在 3576 实测持续播放必崩，
-  # 崩在运行中而非启动时，链式降级兜不住，只能默认绕开。
-  [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$sock" ] && chain=(wl-copy wl-zero wl-soft)
-fi
-if [ ${#chain[@]} -eq 0 ] && [ -n "${DISPLAY:-}" ] \
-   && "$MPV" --gpu-context=help 2>/dev/null | grep -q x11egl; then
+if [ -n "${DISPLAY:-}" ] && "$MPV" --gpu-context=help 2>/dev/null | grep -q x11egl; then
   chain=(x11-copy x11-zero x11-soft)
 fi
 if [ ${#chain[@]} -eq 0 ]; then
@@ -1052,19 +888,18 @@ chmod +x "$R/usr/local/bin/audio-switch"
 info "USB 自动挂载(udev+开机 service)、audio-switch 已写入 /usr/local/bin"
 
 # ---------------------------------------------------------------------------
-# 7.5 kiosk 展示模式（可选）：labwc 会话 autostart 直接全屏播 mpv
+# 7.5 kiosk 展示模式（可选）：UKUI(X11) 会话经 XDG autostart 全屏循环播 mpv
 # ---------------------------------------------------------------------------
 if [ "$KIOSK" = "1" ]; then
   log "启用 kiosk 展示模式（开机自动全屏播 mpv）"
-  DEF_SESSION=labwc
 
   # kiosk 播放脚本：自动探测视频目录（/home/*/Videos 或 /opt/kiosk），可用 KIOSK_VIDEO 直接指定单个文件
+  # 走 mpv-auto：UKUI 会话内 DISPLAY 已就绪，链首命中 x11egl + rkmpp 零拷贝，起不来逐级降级
   cat > "$R/usr/local/bin/kiosk-play.sh" <<'KOEOF'
 #!/bin/sh
-# kiosk 展示：全屏循环播放视频（rk35xx rkmpp 硬解 + wayland 后端）
+# kiosk 展示：全屏循环播放视频（rk35xx rkmpp 硬解，X11/UKUI 会话）
 # 可用环境变量 KIOSK_VIDEO=<单个文件> 或 KIOSK_DIR=<目录> 覆盖默认探测
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
 VIDEO="${KIOSK_VIDEO:-}"
 DIR="${KIOSK_DIR:-}"
 if [ -z "$DIR" ]; then
@@ -1077,7 +912,7 @@ if [ -z "$VIDEO" ] && [ -n "$DIR" ]; then
 fi
 while true; do
   if [ -n "$VIDEO" ]; then
-    mpv --no-terminal --fs --loop=inf --hwdec=rkmpp --vo=gpu --profile=fast \
+    /usr/local/bin/mpv-auto --no-terminal --fs --loop=inf --profile=fast \
       --no-border --cursor-autohide=always "$VIDEO"
   fi
   # 无视频时安静等待：每 5 秒重探测目录，直到出现 mp4 再播（不刷日志）
@@ -1096,21 +931,25 @@ KOEOF
   chmod 755 "$R/usr/local/bin/kiosk-play.sh"
   info "kiosk-play.sh 已写（默认探测 /home/*/Videos 或 /opt/kiosk，可用 KIOSK_VIDEO 覆盖）"
 
-  # labwc autostart：系统级兜底 + 用户级（lightdm autologin 到 $ADMIN_USER 时读此处）
-  mkdir -p "$R/etc/xdg/labwc"
-  cat > "$R/etc/xdg/labwc/autostart" <<'KOEOF'
-#!/bin/sh
-/usr/local/bin/kiosk-play.sh &
+  # XDG autostart（UKUI 遵循 freedesktop 自动启动规范）：系统级 + 用户级
+  mkdir -p "$R/etc/xdg/autostart"
+  cat > "$R/etc/xdg/autostart/kiosk-play.desktop" <<'KOEOF'
+[Desktop Entry]
+Type=Application
+Name=kiosk-play
+Comment=Kiosk fullscreen mpv loop (rkmpp)
+Exec=/usr/local/bin/kiosk-play.sh
+Terminal=false
+X-GNOME-Autostart-enabled=true
 KOEOF
-  chmod 755 "$R/etc/xdg/labwc/autostart"
+  chmod 644 "$R/etc/xdg/autostart/kiosk-play.desktop"
   if id -u "$ADMIN_USER" >/dev/null 2>&1 && [ -d "$R/home/$ADMIN_USER" ]; then
-    mkdir -p "$R/home/$ADMIN_USER/.config/labwc"
-    cp "$R/etc/xdg/labwc/autostart" "$R/home/$ADMIN_USER/.config/labwc/autostart"
-    chmod 755 "$R/home/$ADMIN_USER/.config/labwc/autostart"
+    mkdir -p "$R/home/$ADMIN_USER/.config/autostart"
+    cp "$R/etc/xdg/autostart/kiosk-play.desktop" "$R/home/$ADMIN_USER/.config/autostart/kiosk-play.desktop"
     cr "chown -R $ADMIN_USER:$ADMIN_USER /home/$ADMIN_USER/.config" 2>/dev/null || true
-    info "用户级 autostart 已写 /home/$ADMIN_USER/.config/labwc/autostart"
+    info "用户级 autostart 已写 /home/$ADMIN_USER/.config/autostart/kiosk-play.desktop"
   fi
-  info "kiosk：labwc 会话启动后直接全屏播放 mpv"
+  info "kiosk：UKUI(X11) 会话启动后经 XDG autostart 全屏播放 mpv"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1146,7 +985,7 @@ else
   log "桌面集成安装完成"
   _KIOSK_TAG=""
   [ "$KIOSK" = "1" ] && _KIOSK_TAG=" / kiosk=开"
-  info "桌面组合: $FLAVOR / autologin: $ADMIN_USER / 会话: ${DEF_SESSION:-无}$_KIOSK_TAG"
-  info "mpv 三后端: drm + x11egl + wayland（rkmpp 硬解）"
+  info "桌面环境: X11 → UKUI / autologin: $ADMIN_USER / 会话: ${DEF_SESSION:-无}$_KIOSK_TAG"
+  info "mpv 后端: x11egl + drm（rkmpp 硬解，wayland 已移除）"
   info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / pitch 补丁已入链"
 fi

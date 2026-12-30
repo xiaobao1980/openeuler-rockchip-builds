@@ -5,13 +5,13 @@ name: Build openEuler Desktop Image (RK35xx)
 #
 # 与 build-openeuler.yml 的分工：
 #   build-openeuler.yml       纯净 openEuler 用户态（无桌面，4K 播放机基线）
-#   build-openeuler-desktop.yml  X11(UKUI) + Wayland(labwc) 双桌面，预设 iot 自动登录
+#   build-openeuler-desktop.yml  X11 → UKUI 单桌面，预设 iot 自动登录
 #
 # 桌面栈由 scripts/integrate-desktop.sh 在 chroot 内烘焙：
 #   - UKUI（X11 桌面，openEuler 官方源 dnf install ukui）
-#   - labwc + wlroots（Wayland 合成器，openEuler 源无，chroot 内源码编译）
-#   - lightdm 统一显示管理器，autologin-user=iot 进选定会话（both 默认 labwc/Wayland）
-#   - rkmpp 媒体栈（mpp/rga/ffmpeg-rockchip/mpv，x11+drm+wayland 三后端全开）
+#   - lightdm 统一显示管理器，autologin-user=iot 直接进 UKUI(X11) 会话
+#   - rkmpp 媒体栈（mpp/rga/ffmpeg-rockchip/mpv，x11egl + drm 双后端）
+#   - Wayland 合成器栈（labwc/wlroots/seatd/foot）已整体移除
 #
 # 为什么必须 arm64 原生 runner：chroot 内要原生跑 dnf / meson / ninja / gcc / npm，
 # 全部是原生二进制；x86 + qemu-user 慢一个数量级且 node-gyp 类原生模块易崩。
@@ -35,17 +35,8 @@ on:
           - 24.03-LTS-SP3
           - 24.03-LTS-SP2
           - 24.03-LTS
-      desktop:
-        description: "桌面组合：both=UKUI(X11)+labwc(Wayland) 都装，默认进 Wayland / x11=仅 UKUI / wayland=仅 labwc"
-        type: choice
-        required: true
-        default: both
-        options:
-          - both
-          - x11
-          - wayland
       kiosk:
-        description: "kiosk 展示模式：labwc 会话启动后直接全屏循环播 mpv（rkmpp 硬解）。默认探测 /home/<管理员>/Videos 或 /opt/kiosk 下的 mp4，也可经 KIOSK_VIDEO 指定；选开后 flavor 自动含 Wayland"
+        description: "kiosk 展示模式：UKUI(X11) 会话启动后经 XDG autostart 全屏循环播 mpv（rkmpp 硬解）。默认探测 /home/<管理员>/Videos 或 /opt/kiosk 下的 mp4，也可经 KIOSK_VIDEO 指定"
         type: boolean
         required: false
         default: false
@@ -191,7 +182,7 @@ jobs:
     needs: prepare
     if: ${{ needs.prepare.outputs.count != '0' }}
     runs-on: ubuntu-24.04-arm
-    # 桌面版要 chroot 内源码编译 wlroots+labwc+mpp+rga+ffmpeg+mpv，比纯净版重很多
+    # 桌面版要 chroot 内源码编译 mpp+rga+ffmpeg+mpv + UKUI 桌面组，比纯净版重很多
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -221,7 +212,6 @@ jobs:
       # RK3588/3588s 的 GPU 设备树切换（构建期 fdtoverlay 预叠，见 build-image.sh §4）
       # auto=能叠就叠 / merged=必须预叠 / overlay=只写 extlinux fdtoverlays / off=不动；其余 SoC 不触发
       PANTHOR: ${{ inputs.panthor == 'off' && '0' || inputs.panthor }}
-      DESKTOP_FLAVOR: ${{ inputs.desktop }}
       MPV_X11: "1"
       KIOSK: ${{ inputs.kiosk && '1' || '0' }}
       GH_TOKEN: ${{ github.token }}
@@ -317,7 +307,7 @@ jobs:
             echo "| DTB | \`$DTB\` |"
             echo "| 内核（board.conf） | \`$KERNEL_VER\`（实际以 boot 资产为准） |"
             echo "| boot 资产 | \`$TAG\` |"
-            echo "| 桌面 | ${DESKTOP_FLAVOR}（UKUI X11 + labwc Wayland，lightdm autologin） |"
+            echo "| 桌面 | X11 → UKUI（lightdm autologin） |"
             echo "| CMA | ${CMA_OVERRIDE:-$CMA} |"
             echo "| SELinux | ${SELINUX_MODE} |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -345,8 +335,8 @@ jobs:
       - name: 拼装镜像 + 桌面集成
         run: |
           set -euo pipefail
-          # sudo -E：必须带 INTEGRATE/DESKTOP_FLAVOR/MPV_X11/ADMIN_USER 等一整组变量进 root 环境，
-          # 否则 integrate-desktop.sh 读不到 flavor，会静默退回默认 both
+          # sudo -E：必须带 INTEGRATE/MPV_X11/ADMIN_USER 等一整组变量进 root 环境，
+          # 否则 integrate-desktop.sh 读不到桌面/媒体开关，会退回默认（烘焙 X11→UKUI 桌面）
           sudo -E bash scripts/build-image.sh "$BOOT_TAR" "$OE_XZ" "$GITHUB_WORKSPACE/out.img"
 
       - name: 压缩与校验和
@@ -400,10 +390,10 @@ jobs:
             gh release create "$TAG" ./*.img.xz ./*.sha256 \
               --repo "$GITHUB_REPOSITORY" \
               --title "openEuler ${OE_VER} ${BOARD} Desktop ${DATE} #${GITHUB_RUN_NUMBER}" \
-              --notes "openEuler ${OE_VER} 用户态 + Armbian vendor 内核（${{ steps.pack.outputs.kver }}）+ 双桌面（UKUI X11 + labwc Wayland）
+              --notes "openEuler ${OE_VER} 用户态 + Armbian vendor 内核（${{ steps.pack.outputs.kver }}）+ X11 桌面（UKUI）
           板卡：\`${BOARD}\`   SoC：${{ steps.cfg.outputs.soc }}   DTB：\`${{ steps.cfg.outputs.dtb }}\`
-          桌面组合：${DESKTOP_FLAVOR}（both=UKUI+labwc 都装，默认进 labwc/Wayland；x11=仅 UKUI；wayland=仅 labwc）
-          显示管理器：lightdm，预设管理员 \`${ADMIN_USER:-iot}\` 自动登录桌面
+          桌面环境：X11 → UKUI（openEuler 官方源）；Wayland 合成器栈已移除
+          显示管理器：lightdm，预设管理员 \`${ADMIN_USER:-iot}\` 自动登录 UKUI 会话
           SELinux：${SELINUX_MODE}   CMA：${CMA_OVERRIDE:-auto}
           GPU 设备树（panthor）：${{ steps.pack.outputs.gpu }}${{ steps.pack.outputs.dtb_active && format('（fdt 指向 {0}）', steps.pack.outputs.dtb_active) || '' }}   CSF 固件：${{ steps.pack.outputs.csf_fw }}   Mesa 用户态：${{ steps.pack.outputs.mesa }}
 
@@ -411,9 +401,9 @@ jobs:
           \`\`\`
           xz -dc ${BOARD}-desktop-*.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
           \`\`\`
-          上电后显示器直接进桌面（\`${ADMIN_USER:-iot}\` 自动登录）。mpv 三后端（drm/x11egl/wayland）全开，rkmpp 硬解零拷贝。
+          上电后显示器直接进 UKUI 桌面（\`${ADMIN_USER:-iot}\` 自动登录）。mpv 双后端（x11egl/drm），rkmpp 硬解零拷贝。
           首启会被要求改 \`${ADMIN_USER:-iot}\` 口令（当前 openeuler，弱口令）；root 同。根分区首启自动扩到整盘（\`firstboot-growfs.service\`）。
           板子无 RTC/RTC 掉电重启归 1970：开机自动校时（\`boot-time-sync.service\`），排查看 \`journalctl -u boot-time-sync\` 与 \`date\`。
-          切会话：登录界面选 UKUI(X11) 或 labwc(Wayland)；both 默认 labwc。播放 \`mpv-auto <片源>\` 自动选当前会话的后端。"
+          播放 \`mpv-auto <片源>\` 自动选后端（UKUI 会话内走 x11egl，无桌面时降级到 KMS/DRM）。"
           fi
           echo "Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_STEP_SUMMARY"
