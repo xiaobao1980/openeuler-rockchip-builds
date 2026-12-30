@@ -343,9 +343,181 @@ fi
 # ---------------------------------------------------------------------------
 # 3. 编译 rkmpp 媒体栈（chroot 内；补丁在宿主对源码打）
 # ---------------------------------------------------------------------------
+# 预编译缓存（本仓库 media-cache Release，自动管理）：
+#   6 个组件的编译输入全部可指纹化 —— 各仓 clone 后 HEAD SHA、3 个补丁文件内容、
+#   configure/meson 参数串、openEuler 版本、chroot 内 gcc/glibc/libdrm。
+#   命中：下载 → sha256 → 解包 → ldconfig → 过 media_stack_verify()（与现编同一套断言）；
+#   断言不过按投毒处理：删资产、回退源码编译。未命中：现编 → 断言 → 回填。
+#   开关：MEDIA_CACHE=auto(默认) / off(永不查/不写) / refresh(强制现编并覆盖回填)。
+#   宿主没有 gh/GH_TOKEN/zstd（如本地手工跑）时自动降级为直编，不影响可复现性。
+# ---------------------------------------------------------------------------
 log "== 编译 rkmpp 媒体栈（libdisplay-info/libplacebo/mpp/rga/ffmpeg-rockchip/mpv）=="
 FFMPEG_LIBDIR=/usr/local/lib/ffmpeg-rkmpp
 
+# --- mpv 后端开关（从 3.6 上提：缓存键与编译命令必须共用同一份参数定义）------
+WP_VER="$(cr 'pkg-config --modversion wayland-protocols 2>/dev/null')"
+[ -z "$WP_VER" ] && WP_VER=0
+WL_BUILD=enabled
+if [ "$MEDIA_ONLY" = 1 ]; then
+  WL_BUILD=disabled
+elif [ "$(printf '%s\n' 1.34 "$WP_VER" | sort -V | head -1)" != "1.34" ]; then
+  WL_BUILD=disabled
+  warn "wayland-protocols=$WP_VER < 1.34，mpv wayland 后端关闭（应已升级到 1.50，若到此告警请查编译）"
+fi
+_X11=""
+[ "${MPV_X11:-1}" = "1" ] && _X11="-Dx11=enabled -Dgl-x11=enabled -Degl-x11=enabled"
+[ "$MEDIA_ONLY" = 1 ] && info "media-only：mpv 仅 drm 后端（x11/wayland 关闭），供 mpv-auto 的 KMS 链使用"
+
+# 编译参数钉成字符串：build 与缓存键同用一份，杜绝「键与实际产物脱节」
+FF_CONF="--prefix=/usr/local --libdir=$FFMPEG_LIBDIR --enable-gpl --enable-version3 --enable-nonfree \
+--enable-shared --disable-static --enable-libdrm --enable-rkmpp --enable-rkrga \
+--extra-cflags='-I/usr/local/include' \
+--extra-ldflags='-L/usr/local/lib -L/usr/local/lib64 -Wl,-rpath,$FFMPEG_LIBDIR' \
+--disable-doc --disable-debug --disable-ffplay"
+MPV_CONF="--prefix=/usr/local --buildtype=release $_X11 -Ddrm=enabled -Dwayland=$WL_BUILD \
+-Dalsa=enabled -Dgpl=true -Dlibmpv=true -Dlua=disabled"
+
+# --- 源码级门（补丁 + 上游改版拦截）：命中与否都先跑 --------------------------
+# 放在查缓存之前有三重意义：① 坏源码/上游改版必须挡在缓存门外，不能靠「键一样」
+# 蒙混；② 命中路径的 rootfs 里 /opt/rk-src 会原样进成品镜像，打过补丁的源码才
+# 与缓存产物一致；③ 补丁应用只要秒级。
+log "应用 ffmpeg-rockchip 10-bit pitch 补丁"
+( cd "$SRC/ffmpeg-rockchip"
+  if grep -qs 'rk3576-10bit-pitch' libavcodec/rkmppdec.c; then
+    info "pitch 补丁已在（重复执行或上游已含），跳过"
+  elif git apply --check "$HERE/ffmpeg-rockchip-10bit-pitch.patch" 2>/dev/null; then
+    git apply "$HERE/ffmpeg-rockchip-10bit-pitch.patch" && info "pitch 补丁已应用 (git apply)"
+  elif patch -p1 -F 0 --dry-run --forward < "$HERE/ffmpeg-rockchip-10bit-pitch.patch" >/dev/null 2>&1; then
+    patch -p1 -F 0 --forward < "$HERE/ffmpeg-rockchip-10bit-pitch.patch" >/dev/null && info "pitch 补丁已应用 (patch -p1)"
+  fi
+  grep -q 'rk3576-10bit-pitch' libavcodec/rkmppdec.c || {
+    echo "pitch 补丁未生效：上游 rkmppdec.c 已改版，需重新对齐 scripts/ffmpeg-rockchip-10bit-pitch.patch"
+    exit 1; } ) \
+  || die "ffmpeg-rockchip 10-bit pitch 补丁未能生效"
+
+cd "$SRC/mpv" && git checkout "$MPV_TAG" 2>/dev/null
+log "应用 rkmpp 后端补丁"
+git apply "$HERE/mpp.patch" 2>/tmp/mpv-patch.err || patch -p1 --forward < "$HERE/mpp.patch" 2>>/tmp/mpv-patch.err \
+  || die "mpp.patch 应用失败: $(head -5 /tmp/mpv-patch.err)"
+log "应用 vd_lavc-rkmpp-drm 补丁"
+git apply "$HERE/vd_lavc-rkmpp-drm.patch" 2>/tmp/vd-patch.err || patch -p1 --forward < "$HERE/vd_lavc-rkmpp-drm.patch" 2>>/tmp/vd-patch.err \
+  || die "vd_lavc-rkmpp-drm.patch 应用失败: $(head -5 /tmp/vd-patch.err)"
+
+# --- 产物级断言（命中/现编两条路共用，这是缓存可信的地基）--------------------
+media_stack_verify() {
+  local out plb
+  out=$(cr "/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null | head -1") || { warn "ffmpeg 不可执行"; return 1; }
+  printf '%s' "$out" | grep -q "libavcodec 63\." || { warn "ffmpeg 产物 libavcodec 非 63（9.1 钉版）：$out"; return 1; }
+  cr "/usr/local/bin/ffmpeg -hide_banner -buildconf 2>/dev/null | grep -q enable-rkmpp" \
+    || { warn "ffmpeg buildconf 里没有 --enable-rkmpp"; return 1; }
+  cr "/usr/local/bin/mpv --hwdec=help 2>/dev/null | grep -q rkmpp" \
+    || { warn "mpv --hwdec=help 无 rkmpp（补丁未生效或 ffmpeg 头没找到）"; return 1; }
+  cr "grep -a -q rkmpp /usr/local/bin/mpv" \
+    || { warn "mpv 二进制里没有 rkmpp 字符串（疑似未打补丁的旧产物）"; return 1; }
+  cr "pkg-config --exists rockchip_mpp && pkg-config --exists librga && pkg-config --exists libdisplay-info" >/dev/null \
+    || { warn "mpp/librga/libdisplay-info 的 pkg-config 不齐（解包不完整？）"; return 1; }
+  plb=$(cr "pkg-config --modversion libplacebo" 2>/dev/null) || plb=""
+  [ "$(printf '%s\n' 6.338.2 "${plb:-0}" | sort -V | head -1)" = "6.338.2" ] \
+    || { warn "libplacebo=${plb:-缺失} < 6.338.2"; return 1; }
+  cr "ldconfig -p | grep -q ffmpeg-rkmpp" \
+    || { warn "ldconfig 缓存里没有 ffmpeg-rkmpp 目录（99-ffmpeg-rockchip.conf 缺失？）"; return 1; }
+  info "媒体栈断言 OK：ffmpeg(Lavc63+rkmpp) / mpv(rkmpp hwdec+串) / mpp+rga+di / placebo=$plb"
+  return 0
+}
+
+# --- 缓存键 ------------------------------------------------------------------
+media_cache_key() {
+  local _sha fp
+  _sha() { git -C "$SRC/$1" rev-parse HEAD 2>/dev/null || echo NA; }
+  fp=$( { printf 'oe=%s\n' "$(grep -E '^VERSION=' "$R/etc/os-release" | head -1)"
+          printf 'di=%s\nmpp=%s\nrga=%s\nff=%s\nmpv=%s\nplb=%s\n' \
+            "$(_sha libdisplay-info)" "$(_sha mpp)" "$(_sha rkrga)" \
+            "$(_sha ffmpeg-rockchip)" "$(_sha mpv)" "$(_sha libplacebo)"
+          sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" \
+                    "$HERE/ffmpeg-rockchip-10bit-pitch.patch" 2>/dev/null
+          printf 'ff_conf=%s\nmpv_conf=%s\nmedia_only=%s\n' "$FF_CONF" "$MPV_CONF" "$MEDIA_ONLY"
+          printf 'gcc=%s\nglibc=%s\nlibdrm=%s\n' \
+            "$(cr 'gcc --version | head -1')" "$(cr 'ldd --version | head -1')" "$(cr 'pkg-config --modversion libdrm')"
+        } | sha256sum | awk '{print substr($1,1,16)}') || return 1
+  [ -n "$fp" ] || return 1
+  MC_KEY="rkmedia-ff${FFMPEG_TAG}-mpv${MPV_TAG}-${fp}"
+  info "媒体栈缓存键: $MC_KEY"
+}
+
+media_cache_on() {
+  case "${MEDIA_CACHE:-auto}" in off|OFF|0) return 1 ;; esac
+  command -v gh    >/dev/null 2>&1 || { info "宿主无 gh：媒体栈缓存不可用（本地直编）"; return 1; }
+  command -v zstd  >/dev/null 2>&1 || { info "宿主无 zstd：媒体栈缓存不可用"; return 1; }
+  [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] || { info "无 GH_TOKEN：媒体栈缓存不可用"; return 1; }
+  return 0
+}
+
+# --- 命中路径：下载 → 校验 → 解包 → 断言 ------------------------------------
+media_cache_restore() {
+  mkdir -p "$MC_DIR"
+  rm -f "$MC_DIR/$MC_KEY.tar.zst" "$MC_DIR/$MC_KEY.tar.zst.sha256"
+  if ! gh release download media-cache -R "$MC_REPO" -p "$MC_KEY.tar.zst*" -D "$MC_DIR" \
+        >/dev/null 2>"$MC_DIR-dl.err"; then
+    info "媒体栈缓存未命中（$(head -c 140 "$MC_DIR-dl.err" | tr -d '\n')）→ 源码编译"
+    return 1
+  fi
+  ( cd "$MC_DIR" && sha256sum -c "$MC_KEY.tar.zst.sha256" ) >/dev/null \
+    || { warn "缓存 sha256 校验失败：忽略缓存，回退源码编译"; return 1; }
+  zstd -dcq "$MC_DIR/$MC_KEY.tar.zst" | tar -C "$R" -xf - \
+    || { warn "缓存解包失败：回退源码编译"; return 1; }
+  cr ldconfig
+  info "缓存已解包（$(du -h "$MC_DIR/$MC_KEY.tar.zst" | cut -f1)），跑产物断言…"
+  if media_stack_verify; then
+    log "媒体栈缓存命中：$MC_KEY（跳过 6 个组件编译，省 ~15 分钟）"
+    return 0
+  fi
+  warn "缓存产物未过断言：按投毒处理（删除资产 + 回退源码编译）"
+  gh release delete-asset media-cache "$MC_KEY.tar.zst" -R "$MC_REPO" -y >/dev/null 2>&1 || true
+  gh release delete-asset media-cache "$MC_KEY.tar.zst.sha256" -R "$MC_REPO" -y >/dev/null 2>&1 || true
+  return 1
+}
+
+# --- 回填路径：打包段 3 新落盘产物 → 上传 → 剪枝 ------------------------------
+media_cache_store() {
+  local fl="$MC_DIR/files" n id
+  mkdir -p "$MC_DIR"   # refresh 路径不经过 restore，目录可能还没建
+  ( cd "$R" && find usr/local etc/ld.so.conf.d \( -type f -o -type l \) -newer "$MC_STAMP" -print0 ) > "$fl" \
+    || { warn "缓存打包清单收集失败，跳过回填"; return 0; }
+  n=$(tr -cd '\0' < "$fl" | wc -c | tr -d ' ')
+  [ "${n:-0}" -gt 20 ] || { warn "媒体栈新产物文件数异常（$n），跳过回填"; return 0; }
+  tar -C "$R" --null -T "$fl" --no-recursion -cf - | zstd -q -T0 -12 -o "$MC_DIR/$MC_KEY.tar.zst" \
+    || { warn "缓存打包压缩失败，跳过回填"; return 0; }
+  ( cd "$MC_DIR" && sha256sum "$MC_KEY.tar.zst" > "$MC_KEY.tar.zst.sha256" )
+  gh release create media-cache -R "$MC_REPO" --prerelease \
+    --title "媒体栈预编译缓存（integrate-desktop.sh 自动管理）" \
+    --notes "键 = 各组件源码 SHA + 补丁文件内容 + configure/meson 参数 + 工具链指纹 的 sha256 前 16 位。命中/回填逻辑见 scripts/integrate-desktop.sh（MEDIA_CACHE=auto/off/refresh）。仅供构建链自用，非交付物；断言与现编共用 media_stack_verify()，不过即删。" \
+    >/dev/null 2>&1 || true
+  if gh release upload media-cache "$MC_DIR/$MC_KEY.tar.zst" "$MC_DIR/$MC_KEY.tar.zst.sha256" \
+       -R "$MC_REPO" --clobber >/dev/null 2>&1; then
+    info "媒体栈缓存已回填：media-cache / $MC_KEY（$(du -h "$MC_DIR/$MC_KEY.tar.zst" | cut -f1)，$n 个文件）"
+  else
+    warn "缓存上传失败（不影响本次产物）"
+    return 0
+  fi
+  # 剪枝：tar 与 sha 各按最新 24 份保留（资产 id 单调增，倒序截尾）
+  for n in .tar.zst .tar.zst.sha256; do
+    for id in $(gh api "repos/$MC_REPO/releases/media-cache/assets" \
+                  --jq ".[] | select(.name | endswith(\"$n\")) | \"\(.id) \(.name)\"" \
+                  | sort -rn | awk 'NR>24{print $1}'); do
+      gh api -X DELETE "repos/$MC_REPO/releases/assets/$id" >/dev/null 2>&1 || true
+    done
+  done
+  rm -f "$MC_DIR/$MC_KEY.tar.zst" "$MC_DIR/$MC_KEY.tar.zst.sha256"
+  return 0
+}
+
+# --- 编译函数（现编路径；打包时间戳必须先于第一笔 install）-------------------
+MC_REPO="${GITHUB_REPOSITORY:-xiaobao1980/openeuler-rockchip-builds}"
+MC_DIR=/tmp/media-cache
+MC_STAMP=/tmp/media-cache-stamp
+MC_KEY=""
+touch "$MC_STAMP"
+media_build_stack() {
 # 3.0 libdisplay-info（mpv drm VO 硬依赖：meson.build 解析 EDID；桌面/无桌面都编）
 ( cr "cd /opt/rk-src/libdisplay-info && rm -rf build && meson setup build --prefix=/usr/local --buildtype=release -Doptimization=2 && ninja -C build install && ldconfig" ) \
   || die "libdisplay-info 编译失败"
@@ -373,71 +545,42 @@ info "MPP=$(cr 'pkg-config --modversion rockchip_mpp')"
   || die "rkrga 编译失败"
 info "RGA=$(cr 'pkg-config --modversion librga')"
 
-# 3.4 ffmpeg-rockchip（隔离到 FFMPEG_LIBDIR）
-# 先打 10-bit pitch 修复：上游线性分支把 MPP 的「像素」单位 hor_stride 直接当 DRM「字节」
-# pitch 用，NV15/NV20 的 planes[1].offset 与 linesize 全错位 —— 10-bit 零拷贝蓝屏、
-# 拷回在 imgutils.c 断言失败都出自这一处（RK3576 板端已实证）。
-log "应用 ffmpeg-rockchip 10-bit pitch 补丁"
-( cd "$SRC/ffmpeg-rockchip"
-  if grep -qs 'rk3576-10bit-pitch' libavcodec/rkmppdec.c; then
-    info "pitch 补丁已在（重复执行或上游已含），跳过"
-  elif git apply --check "$HERE/ffmpeg-rockchip-10bit-pitch.patch" 2>/dev/null; then
-    git apply "$HERE/ffmpeg-rockchip-10bit-pitch.patch" && info "pitch 补丁已应用 (git apply)"
-  elif patch -p1 -F 0 --dry-run --forward < "$HERE/ffmpeg-rockchip-10bit-pitch.patch" >/dev/null 2>&1; then
-    patch -p1 -F 0 --forward < "$HERE/ffmpeg-rockchip-10bit-pitch.patch" >/dev/null && info "pitch 补丁已应用 (patch -p1)"
-  fi
-  grep -q 'rk3576-10bit-pitch' libavcodec/rkmppdec.c || {
-    echo "pitch 补丁未生效：上游 rkmppdec.c 已改版，需重新对齐 scripts/ffmpeg-rockchip-10bit-pitch.patch"
-    exit 1; } ) \
-  || die "ffmpeg-rockchip 10-bit pitch 补丁未能生效"
-
+# 3.4 ffmpeg-rockchip（隔离到 FFMPEG_LIBDIR；10-bit pitch 补丁已上提到查缓存之前）
 ( cd "$SRC/ffmpeg-rockchip"
   cr "export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/local/share/pkgconfig:\$PKG_CONFIG_PATH; \
-      cd /opt/rk-src/ffmpeg-rockchip && ./configure --prefix=/usr/local --libdir=$FFMPEG_LIBDIR \
-      --enable-gpl --enable-version3 --enable-nonfree --enable-shared --disable-static \
-      --enable-libdrm --enable-rkmpp --enable-rkrga \
-      --extra-cflags='-I/usr/local/include' \
-      --extra-ldflags='-L/usr/local/lib -L/usr/local/lib64 -Wl,-rpath,$FFMPEG_LIBDIR' \
-      --disable-doc --disable-debug --disable-ffplay && make -j\$(nproc) && make install" ) \
+      cd /opt/rk-src/ffmpeg-rockchip && ./configure $FF_CONF && make -j\$(nproc) && make install" ) \
   || die "ffmpeg-rockchip 编译失败"
 cr "echo $FFMPEG_LIBDIR > /etc/ld.so.conf.d/99-ffmpeg-rockchip.conf && ldconfig"
 info "ffmpeg=$(cr '/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null | head -1')"
 
-# 3.5 mpv 补丁（宿主对 rootfs 内源码打，避免 chroot 看不到仓库补丁）
-cd "$SRC/mpv" && git checkout "$MPV_TAG" 2>/dev/null
-log "应用 rkmpp 后端补丁"
-git apply "$HERE/mpp.patch" 2>/tmp/mpv-patch.err || patch -p1 --forward < "$HERE/mpp.patch" 2>>/tmp/mpv-patch.err \
-  || die "mpp.patch 应用失败: $(head -5 /tmp/mpv-patch.err)"
-log "应用 vd_lavc-rkmpp-drm 补丁"
-git apply "$HERE/vd_lavc-rkmpp-drm.patch" 2>/tmp/vd-patch.err || patch -p1 --forward < "$HERE/vd_lavc-rkmpp-drm.patch" 2>>/tmp/vd-patch.err \
-  || die "vd_lavc-rkmpp-drm.patch 应用失败: $(head -5 /tmp/vd-patch.err)"
-
-# 3.6 mpv 编译（桌面：x11+drm+wayland 三后端；无桌面 media-only：仅 drm，避免链到未编译的桌面库）
-WP_VER="$(cr 'pkg-config --modversion wayland-protocols 2>/dev/null')"
-[ -z "$WP_VER" ] && WP_VER=0
-WL_BUILD=enabled
-if [ "$MEDIA_ONLY" = 1 ]; then
-  WL_BUILD=disabled
-elif [ "$(printf '%s\n' 1.34 "$WP_VER" | sort -V | head -1)" != "1.34" ]; then
-  WL_BUILD=disabled
-  warn "wayland-protocols=$WP_VER < 1.34，mpv wayland 后端关闭（应已升级到 1.50，若到此告警请查编译）"
-fi
-_X11=""
-[ "${MPV_X11:-1}" = "1" ] && _X11="-Dx11=enabled -Dgl-x11=enabled -Degl-x11=enabled"
-[ "$MEDIA_ONLY" = 1 ] && info "media-only：mpv 仅 drm 后端（x11/wayland 关闭），供 mpv-auto 的 KMS 链使用"
+# 3.5 mpv 编译（桌面：x11+drm+wayland 三后端；无桌面 media-only：仅 drm，避免链到未编译的桌面库）
+#     补丁与后端开关（WP_VER/WL_BUILD/_X11）均已上提：补丁在查缓存门前，开关供键与命令共用
 ( cd "$SRC/mpv"
   cr "export PKG_CONFIG_PATH=$FFMPEG_LIBDIR/pkgconfig:/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:/usr/local/lib64/pkgconfig:\$PKG_CONFIG_PATH; \
       export LDFLAGS='-Wl,-rpath,/usr/local/lib -Wl,-rpath,/usr/local/lib64'; \
-      cd /opt/rk-src/mpv && rm -rf build && meson setup build --prefix=/usr/local --buildtype=release \
-      $_X11 -Ddrm=enabled -Dwayland=$WL_BUILD -Dalsa=enabled -Dgpl=true -Dlibmpv=true -Dlua=disabled \
+      cd /opt/rk-src/mpv && rm -rf build && meson setup build $MPV_CONF \
       && ninja -C build install && ldconfig" ) \
   || die "mpv 编译失败"
 cr "ldconfig"
 info "mpv=$(cr '/usr/local/bin/mpv --version 2>/dev/null | head -1')"
-if ! cr "/usr/local/bin/mpv --hwdec=help 2>/dev/null | grep -q rkmpp"; then
-  die "rkmpp hwdec 未出现（补丁未生效或 ffmpeg-rockchip 头文件未找到）"
+}
+
+# --- 调度：命中秒装；未命中/refresh 现编 → 断言 → 回填 ------------------------
+MC_HIT=0
+if media_cache_on; then
+  if [ "${MEDIA_CACHE:-auto}" = refresh ]; then
+    log "MEDIA_CACHE=refresh：跳过查缓存，强制源码编译并覆盖回填"
+    media_cache_key || warn "缓存键计算失败，本次不回填"
+  elif media_cache_key && media_cache_restore; then
+    MC_HIT=1
+  fi
 fi
-info "rkmpp hwdec 校验通过"
+if [ "$MC_HIT" != 1 ]; then
+  media_build_stack
+  media_stack_verify || die "媒体栈产物断言未过（源码现编路径也要过关）"
+  info "ffmpeg=$(cr '/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null | head -1')"
+  if media_cache_on && [ -n "$MC_KEY" ]; then media_cache_store; fi
+fi
 
 # ---------------------------------------------------------------------------
 # 4. 桌面环境：UKUI(X11)（both / x11）
