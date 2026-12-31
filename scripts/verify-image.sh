@@ -396,6 +396,19 @@ case ",${INTEGRATE:-none}," in
     case "$FAMILY" in
       rk3588|rk3588s)
         chk "panthor 用户态驱动已烘焙 (panthor_dri.so)" "[ -e '$MP/usr/local/lib64/dri/panthor_dri.so' ]"
+        # §3.2 实体断言：链接在 ≠ 实体含码。dril megadriver 下 panthor_dri.so 是指向
+        # libdril_dri.so 的符号链接，跨版本错链会让入口悬空/指错文件 → loader 静默回落
+        # swrast（蓝屏根因）。解引用到实体后验其真含 panthor UMD 入口符号。用 grep -a
+        # 而非 strings：符号是 .so dynstr 里的字面串，grep -a 等价且免依赖 binutils。
+        if [ -e "$MP/usr/local/lib64/dri/panthor_dri.so" ]; then
+          _preal=$(readlink -f "$MP/usr/local/lib64/dri/panthor_dri.so" 2>/dev/null)
+          if [ -n "$_preal" ] && [ -f "$_preal" ]; then
+            chk "panthor 实体含 UMD 入口符号 (__driDriverGetExtensions_panthor)" \
+              "grep -aq '__driDriverGetExtensions_panthor' '$_preal'"
+          else
+            bad "panthor_dri.so 是悬空链接（readlink -f 解析不到实体）—— loader 会静默回落 swrast"
+          fi
+        fi
         _mv=$(ls "$MP"/usr/local/lib64/libgallium-*.so* 2>/dev/null \
               | sed -n 's|.*libgallium-\([0-9][0-9]*\.[0-9][0-9.]*\).*|\1|p' | sed 's|\.*$||' | awk 'NR==1')
         case "$_mv" in
