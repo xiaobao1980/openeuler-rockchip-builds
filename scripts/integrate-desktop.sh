@@ -475,6 +475,49 @@ if [ "$DESKTOP" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 4.6 GPU/桌面首启自检（§3.3 GL 实际后端 + §3.4 UKUI 合成器存活）
+#     运行时检查，离线 verify 跑不了（CI 无 Mali GPU），故做成板侧首启 oneshot 服务。
+#     只诊断不拦启动：脚本恒 exit 0，unit 再配 SuccessExitStatus 兜底。期望驱动名按
+#     SoC 家族注入 unit 的 Environment；eglinfo 靠烘 mesa-utils 提供，缺则自检回退 sysfs。
+# ---------------------------------------------------------------------------
+if [ "$DESKTOP" = 1 ]; then
+  log "预置 GPU/桌面首启自检服务"
+  dnf_install_loose mesa-utils   # 提供 eglinfo；缺则自检自动回退 sysfs KMD 绑定判定
+  case "${FAMILY:-}" in
+    rk3588|rk3588s) _exp_drv=panthor ;;
+    rk3528)         _exp_drv=lima ;;
+    *)              _exp_drv=panfrost ;;
+  esac
+  [ -f "$HERE/gpu-desktop-selfcheck.sh" ] || die "缺 scripts/gpu-desktop-selfcheck.sh"
+  mkdir -p "$R/usr/sbin" "$R/etc/systemd/system/multi-user.target.wants"
+  install -m 0755 "$HERE/gpu-desktop-selfcheck.sh" "$R/usr/sbin/rk-gpu-desktop-selfcheck"
+  cat > "$R/etc/systemd/system/rk-gpu-desktop-selfcheck.service" <<UNIT
+[Unit]
+Description=openEuler RK GPU/桌面首启自检（GL 后端 + UKUI 存活）
+After=display-manager.service
+Wants=display-manager.service
+FailureAction=none
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+Environment=EXPECTED_GL_DRIVER=$_exp_drv
+ExecStart=/usr/sbin/rk-gpu-desktop-selfcheck
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+SuccessExitStatus=0 1 2 3 4 5 6 7
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  ln -sf ../rk-gpu-desktop-selfcheck.service \
+    "$R/etc/systemd/system/multi-user.target.wants/rk-gpu-desktop-selfcheck.service"
+  info "已预置 GPU/桌面首启自检（期望 GL 驱动: $_exp_drv）"
+fi
+
+# ---------------------------------------------------------------------------
 # 5. 显示管理器：lightdm（统一，autologin 到 admin 用户）—— media-only 跳过
 # ---------------------------------------------------------------------------
 if [ "$MEDIA_ONLY" = 0 ]; then

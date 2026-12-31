@@ -104,6 +104,10 @@ chk "时区 = ${TIMEZONE:-Asia/Shanghai} (/etc/timezone)" \
 if [ -f "$MP/etc/lightdm/lightdm.conf.d/10-autologin.conf" ]; then
   chk "系统默认语言 = zh_CN.UTF-8 (/etc/locale.conf)" \
     "grep -q '^LANG=zh_CN.UTF-8' '$MP/etc/locale.conf' 2>/dev/null"
+  chk "GPU/桌面首启自检脚本就位可执行" \
+    "[ -x '$MP/usr/sbin/rk-gpu-desktop-selfcheck' ]"
+  chk "GPU/桌面首启自检服务已装且开机自启" \
+    "[ -f '$MP/etc/systemd/system/rk-gpu-desktop-selfcheck.service' ] && [ -L '$MP/etc/systemd/system/multi-user.target.wants/rk-gpu-desktop-selfcheck.service' ]"
 fi
 
 # 首启自动扩容：镜像按内容定尺寸（约 3G），不装这个服务烧到大卡就是整盘浪费。

@@ -784,7 +784,7 @@ for _INT in "${_INTS[@]}"; do
       log "集成安装：desktop（X11 → UKUI）"
       [ -f "$HERE/integrate-desktop.sh" ] || die "找不到 scripts/integrate-desktop.sh"
       mount_chroot
-      bash "$HERE/integrate-desktop.sh" "$R" \
+      FAMILY="${FAMILY:-}" bash "$HERE/integrate-desktop.sh" "$R" \
         --mpv-x11="${MPV_X11:-1}" \
         --admin-user="${ADMIN_USER:-iot}" \
         --kiosk="${KIOSK:-0}" \
