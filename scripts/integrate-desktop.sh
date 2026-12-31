@@ -458,6 +458,23 @@ if [ "$DESKTOP" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 4.5 系统默认语言：中文（zh_CN.UTF-8）
+#     字体已在 §0 装（google-noto-cjk-fonts）；这里补 locale 数据并把默认语言写进
+#     /etc/locale.conf。chroot 内 localectl 依赖运行态 systemd 不可用，故直接落文件，
+#     systemd 开机读取 → UKUI 会话与 TTY 默认中文。media-only(headless) 不设，保持默认。
+# ---------------------------------------------------------------------------
+if [ "$DESKTOP" = 1 ]; then
+  log "设系统默认语言为中文（zh_CN.UTF-8）"
+  dnf_install_loose glibc-langpack-zh
+  if cr "locale -a 2>/dev/null | grep -qi '^zh_CN\.\(utf8\|UTF-8\)$'"; then
+    printf 'LANG=zh_CN.UTF-8\n' > "$R/etc/locale.conf"
+    info "已写 /etc/locale.conf: LANG=zh_CN.UTF-8（glibc-langpack-zh 就位）"
+  else
+    warn "zh_CN.UTF-8 语言数据缺失（glibc-langpack-zh 未装上）：跳过设默认，避免指向不存在的 locale"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # 5. 显示管理器：lightdm（统一，autologin 到 admin 用户）—— media-only 跳过
 # ---------------------------------------------------------------------------
 if [ "$MEDIA_ONLY" = 0 ]; then
