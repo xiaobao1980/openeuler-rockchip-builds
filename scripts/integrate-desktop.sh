@@ -350,7 +350,10 @@ media_cache_store() {
     || { warn "缓存打包清单收集失败，跳过回填"; return 0; }
   n=$(tr -cd '\0' < "$fl" | wc -c | tr -d ' ')
   [ "${n:-0}" -gt 20 ] || { warn "媒体栈新产物文件数异常（$n），跳过回填"; return 0; }
-  tar -C "$R" --null -T "$fl" --no-recursion -cf - | zstd -q -T0 -12 -o "$MC_DIR/$MC_KEY.tar.zst" \
+  # GNU tar 1.35+ 严格按 POSIX 解析选项：-C 是 positional，--no-recursion 放在 -T 之后会报
+  # "options were used after non-option arguments" 并失败（实测 runner 上回填被跳过）。
+  # 改为先 cd 进 rootfs，所有选项前置、列表放最后，GNU tar / bsdtar 均兼容。
+  ( cd "$R" && tar -cf - --no-recursion --null -T "$fl" ) | zstd -q -T0 -12 -o "$MC_DIR/$MC_KEY.tar.zst" \
     || { warn "缓存打包压缩失败，跳过回填"; return 0; }
   ( cd "$MC_DIR" && sha256sum "$MC_KEY.tar.zst" > "$MC_KEY.tar.zst.sha256" )
   gh release create media-cache -R "$MC_REPO" --prerelease \
