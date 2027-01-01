@@ -1008,6 +1008,58 @@ KOEOF
 fi
 
 # ---------------------------------------------------------------------------
+# 7.6 音频默认项纠偏（仅桌面镜像，PulseAudio 栈）
+# CM3588 实测两坑（思路移植自 armbian cm3588-nas-hdmi-audio-guide §7，栈换成 PA 等价实现）：
+#   ① 默认 sink 开机错挂 dp0（USB-C 口常无头）→ 插着线的 HDMI 座无声；
+#   ② rt5616 3.5mm 插孔检测把 output 判 available=no → 3.5mm 出口整个消失。
+# 纠偏脚本经 XDG autostart 每次登录跑一遍：只纠上述两个错判，不抢用户正在用的其它口。
+# ---------------------------------------------------------------------------
+if [ "$MEDIA_ONLY" = 0 ]; then
+log "音频默认项纠偏（PulseAudio）"
+mkdir -p "$R/usr/local/bin"
+cat > "$R/usr/local/bin/rk-audio-fix.sh" <<'AUDEOF'
+#!/bin/bash
+# CM3588 音频默认项纠偏（PulseAudio 版，思路参照 armbian cm3588-nas-hdmi-audio-guide §7）
+# 1) rt5616 插孔检测把 output 判 available=no 时强制回含输出 profile；
+# 2) 默认 sink 落在无头的 dp0 时，按 DRM 实际连接重定向到插了线的 HDMI 座。
+# 只纠偏、不抢用户正在用的其它口。
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+# autostart 可能早于 pulseaudio 起来：等 socket 最多 60s，等声卡最多再 30s
+n=0
+while [ ! -S "$XDG_RUNTIME_DIR/pulse/native" ] && [ "$n" -lt 60 ]; do n=$((n+1)); sleep 1; done
+[ -S "$XDG_RUNTIME_DIR/pulse/native" ] || exit 0
+n=0
+while [ "$n" -lt 30 ]; do pactl list cards short 2>/dev/null | grep -q rt5616 && break; n=$((n+1)); sleep 1; done
+pactl list cards short 2>/dev/null | grep -q rt5616 || exit 0
+if ! pactl list sinks short | grep -q rt5616; then
+  pactl set-card-profile alsa_card.platform-rt5616-sound output:stereo-fallback
+fi
+def="$(pactl info | awk -F': ' '/Default Sink/{print $2}')"
+if [ "$def" = "alsa_output.platform-dp0-sound.stereo-fallback" ]; then
+  if [ "$(cat /sys/class/drm/card0-HDMI-A-1/status 2>/dev/null)" = connected ]; then
+    pactl set-default-sink alsa_output.platform-hdmi0-sound.stereo-fallback
+  elif [ "$(cat /sys/class/drm/card0-HDMI-A-2/status 2>/dev/null)" = connected ]; then
+    pactl set-default-sink alsa_output.platform-hdmi1-sound.stereo-fallback
+  fi
+fi
+AUDEOF
+chmod 755 "$R/usr/local/bin/rk-audio-fix.sh"
+mkdir -p "$R/etc/xdg/autostart"
+cat > "$R/etc/xdg/autostart/rk-audio-fix.desktop" <<'ADSK'
+[Desktop Entry]
+Type=Application
+Name=RK Audio Fix
+Comment=纠偏 PulseAudio 默认出口与 3.5mm profile（幂等）
+Exec=/usr/local/bin/rk-audio-fix.sh
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-Phase=Applications
+ADSK
+chmod 644 "$R/etc/xdg/autostart/rk-audio-fix.desktop"
+info "rk-audio-fix.sh + autostart 已写（登录会话内纠偏 dp0 错挂与 rt5616 profile，幂等）"
+fi
+
+# ---------------------------------------------------------------------------
 # 8. 设为图形界面默认启动 + 启用 lightdm —— media-only 跳过（headless 保持 multi-user.target）
 # ---------------------------------------------------------------------------
 if [ "$MEDIA_ONLY" = 0 ]; then
