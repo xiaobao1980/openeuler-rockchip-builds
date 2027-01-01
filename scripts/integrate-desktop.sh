@@ -829,56 +829,94 @@ ln -sf /etc/systemd/system/usb-automount-boot.service \
   "$R/etc/systemd/system/multi-user.target.wants/usb-automount-boot.service"
 
 # audio-switch：命令式切换默认音频出口（写 /etc/asound.conf，全部应用跟随）
+# 与姊妹仓 armbian-custom-builds 的 common/extensions/audio-friendly-names.sh 同源，
+# 参照 docs/cm3588-nas-hdmi-audio-guide.md §7 修三处实测坑：
+#   ① 卡名读 /sys/class/sound/cardN/id 而非 /proc/asound/cards 方括号（15 字符卡名会截断带 "]:")
+#   ② 按 ID_PATH 关键字探测而非写死卡号（HDMI-IN 是纯采集卡，不能当输出）
+#   ③ 标签统一带「3.5mm」字样，和桌面友好命名一致，面板里一眼认得出绿色耳机口
 cat > "$R/usr/local/bin/audio-switch" <<'AUDIOSWEOF'
 #!/usr/bin/env bash
-# audio-switch —— RK3576/35xx 音频出口切换（3.5mm / HDMI / SPDIF）
+# audio-switch —— RK35xx 音频出口切换（3.5mm / HDMI-0 / HDMI-1 / DP / S/PDIF）
 # 原理：写 /etc/asound.conf 把 alsa "default" 指向目标卡，全部应用跟随；
-#       卡名从 /proc/asound/cards 按卡号自动探测（换板无需改声卡名，探测失败回退内建名）；
+#       卡号按 ID_PATH 关键字现场探测，卡名取 sysfs id（不写死 0/1/2，不受 15 字符截断影响）；
 #       3.5mm 若存在 HT5010 控件（numid=31/3）则自动补路由，其他 codec 自动跳过。
 # 用法：
-#   audio-switch 3.5|hdmi|spdif   切换（需 root）
-#   audio-switch status           查看当前出口
-#   audio-switch test             播 3 秒 1kHz 测试音（需 mpv 或 speaker-test）
+#   sudo audio-switch 3.5|hdmi|hdmi1|dp|spdif   切换（需 root）
+#   audio-switch list|status                    查看候选 / 当前出口
+#   sudo audio-switch test                      播 3 秒 1kHz 测试音
 set -u
 CONF=/etc/asound.conf
 
 get_cur() { [ -f "$CONF" ] && grep -o 'hw:[A-Za-z_0-9]*' "$CONF" | head -1 || echo "未配置"; }
 
-# 从 /proc/asound/cards 按声卡「名字」定位卡号（不是写死 card0/1/2）。
-# 实测 RK3588 板上 card0=rockchiphdmiin(HDMI 输入)、card1=realtekrt5616co(3.5mm)、card2=hdmi0，
-# 若照搬固定卡号会把 3.5mm 误指向 HDMI-IN。按名字匹配 + 排除关键字，跨板通用。
-# card_pick <包含正则> <排除正则> → 首个匹配的卡号
-card_pick() {
-    awk -v inc="$1" -v exc="${2:-}" '
-        $1 ~ /^[0-9]+$/ {
-            name=$2; gsub(/^\[|\]:?$/, "", name); low=tolower(name)
-            if (low ~ inc && (exc == "" || low !~ exc)) { print $1; exit }
-        }' /proc/asound/cards 2>/dev/null
+card_name() { cat "/sys/class/sound/card$1/id" 2>/dev/null; }
+
+# $1 = ID_PATH 的扩展正则；命中回卡号。udevadm 拿不到时退回 card id
+find_card() {
+    local c idpath
+    for c in /sys/class/sound/card[0-9]*; do
+        [ -e "$c" ] || continue
+        idpath=$(udevadm info --query=property --path="$c" 2>/dev/null | sed -n 's/^ID_PATH=//p')
+        [ -n "$idpath" ] || idpath=$(cat "$c/id" 2>/dev/null)
+        if printf '%s' "$idpath" | grep -Eq "$1"; then
+            echo "${c##*/card}"
+            return 0
+        fi
+    done
+    return 1
 }
 
-# 从 /proc/asound/cards 按卡号取真实卡名（如 " 1 [realtekrt5616co]:" → realtekrt5616co）
-card_name() {
-    awk -v n="$1" '$1 == n { gsub(/^\[|\]:?$/, "", $2); print $2; exit }' /proc/asound/cards 2>/dev/null
+has_playback() { ls -d "/proc/asound/card$1/pcm"*p >/dev/null 2>&1; }
+
+# 与 rk-audio-names.sh 的 friendly_name 保持同一措辞；3.5mm 字样必须有
+label_of() {
+    case "$1" in
+        *hdmiin*|*hdmirx*|*hdmi-rx*|*hdmi_rx*) echo "HDMI-IN 采集" ;;
+        *hdmi0*) echo "HDMI-0" ;;
+        *hdmi1*) echo "HDMI-1" ;;
+        *it6621*) echo "HDMI(IT6621 桥)" ;;
+        *hdmi*) echo "HDMI" ;;
+        *dp0*|*dp1*|*dp2*|*usbdp*) echo "DP(USB-C)" ;;
+        *edp*) echo "eDP" ;;
+        *spdif*) echo "S/PDIF" ;;
+        *es7243*|*linein*|*line-in*|*pdm-mic*) echo "线路/麦克风输入" ;;
+        *ms4344*) echo "3.5mm(占位无声)" ;;
+        *ht5010*) echo "3.5mm 耳机" ;;
+        *rt5616*|*es8388*|*es8328*|*es8316*|*es8323*|*wm8960*) echo "3.5mm 耳机/麦克风" ;;
+        *rk809*|*rk817*|*rk816*) echo "3.5mm(PMIC codec)" ;;
+        *codec*|*headphone*|*audio*) echo "3.5mm 耳机/麦克风" ;;
+        *) echo "其它" ;;
+    esac
 }
 
-# HT5010 专属路由：仅当声卡上存在 numid=31 控件才设置（其他 codec / 未装 amixer 自动跳过）
+idpath_of() {
+    local p
+    p=$(udevadm info --query=property --path="/sys/class/sound/card$1" 2>/dev/null | sed -n 's/^ID_PATH=//p')
+    [ -n "$p" ] && printf '%s' "$p" || cat "/sys/class/sound/card$1/id" 2>/dev/null
+}
+
+# HT5010 专属路由：仅当声卡真拿到 numid=31 控件才设置（amixer 声卡不可访问时也可能 rc=0）
 fix_ht5010_route() {
     command -v amixer >/dev/null 2>&1 || return 0
     local probe
     probe="$(amixer -c "$1" cget numid=31 2>&1)"
-    echo "$probe" | grep -q 'numid=31' || return 0   # 没拿到真实控件 → 跳过
+    echo "$probe" | grep -q 'numid=31' || return 0
     amixer -c "$1" cset numid=31 0 >/dev/null 2>&1   # Transmit SDO2 Source = From PATH0
-    amixer -c "$1" cset numid=3  0 >/dev/null 2>&1   # SDIx Select = Auto（非 Auto 会算出 bclk=0）
+    amixer -c "$1" cset numid=3  0 >/dev/null 2>&1   # SDIx Select = Auto
 }
 
 do_switch() {
-    local name="$1" inc="$2" exc="$3"
-    local num card
-    num="$(card_pick "$inc" "$exc")"
-    [ -n "$num" ] || { echo "未找到 $name 对应声卡（audio-switch list 查看）"; return 1; }
-    card="$(card_name "$num")"
+    local regex="$1" label="$2" num card
+    [ "$(id -u)" = 0 ] || { echo "切换需要 root：sudo audio-switch $label"; return 1; }
+    num=$(find_card "$regex") || { echo "没找到 $label 声卡，先跑 audio-switch list"; return 1; }
+    card=$(card_name "$num")
+    [ -n "$card" ] || { echo "读不到 card$num 的卡名"; return 1; }
+    if ! has_playback "$num"; then
+        echo "$label (card$num: $card) 没有播放设备（纯采集卡），不能当默认出口"
+        return 1
+    fi
     cat > "$CONF.tmp" << EOF
-# 由 audio-switch 生成（$(date '+%F %T')）：默认输出 → $name (card$num: $card)
+# 由 audio-switch 生成（$(date '+%F %T')）：默认输出 → $label (card$num: $card)
 pcm.!default {
     type plug
     slave.pcm "hw:$card"
@@ -889,35 +927,52 @@ ctl.!default {
 }
 EOF
     mv "$CONF.tmp" "$CONF" || { echo "写 $CONF 失败（需要 root）"; return 1; }
-    case "$inc" in *rt5616*|*es8388*|*ht5010*) fix_ht5010_route "$num" ;; esac
-    echo "已切换默认音频出口 → $name (hw:$card / card$num)"
+    fix_ht5010_route "$num"
+    echo "已切换默认音频出口 → $label (hw:$card / card$num)"
     echo "   当前 $CONF: $(get_cur)"
     echo "   验证：audio-switch status；听音用 audio-switch test 或直接播片"
 }
 
+show_list() {
+    local c num id
+    echo "== 声卡清单（card / 卡名 / 出口 / 播放设备）=="
+    for c in /sys/class/sound/card[0-9]*; do
+        [ -e "$c" ] || continue
+        num=${c##*/card}
+        id=$(idpath_of "$num")
+        printf "  card%-2s %-18s %-22s %s\n" "$num" "$(card_name "$num")" "$(label_of "$id")" \
+            "$(has_playback "$num" && echo 有 || echo 无-纯采集)"
+    done
+}
+
 case "${1-}" in
-    list|ls)
-        echo "== 声卡清单（卡号 / 名字）=="; cat /proc/asound/cards ;;
-    3.5|35|3.5mm)  do_switch "3.5mm(板载 codec)" 'rt5616|es8388|es8323|ht5010|wm8960|audio|codec' 'hdmi|dp|in|usb' ;;
-    hdmi)          do_switch "HDMI"   'hdmi' 'in' ;;
-    spdif|spdif-out) do_switch "SPDIF" 'spdif|iec958|digital' '' ;;
+    list|ls) show_list ;;
+    # hdmi 目标用精确节点名排除 hdmiin-sound（纯采集，POSIX ERE 无负向断言）
+    3.5|35|3.5mm|headphone) do_switch 'rt5616|es8388|es8328|es8316|es8323|wm8960|rk809|rk817|rk816|ht5010|codec|headphone' "3.5mm" ;;
+    hdmi|hdmi0)             do_switch 'hdmi0|hdmi-sound|hdmi_sound' "HDMI-0" ;;
+    hdmi1)                  do_switch 'hdmi1' "HDMI-1" ;;
+    it6621|bridge)          do_switch 'it6621' "HDMI(IT6621 桥)" ;;
+    dp|dp0|usb-c)           do_switch 'dp0|dp1|dp2|usbdp' "DP(USB-C)" ;;
+    spdif|spdif-out)        do_switch 'spdif|iec958|digital' "S/PDIF" ;;
     status)
-        echo "== 声卡清单 =="; cat /proc/asound/cards
-        echo "== 当前默认 =="; get_cur
+        show_list
+        echo "== 当前 $CONF =="; get_cur
         if command -v amixer >/dev/null 2>&1; then
-            probe="$(amixer -c 0 cget numid=31 2>&1)"
+            num=$(find_card 'rt5616|es8388|ht5010|codec|headphone' || echo 0)
+            probe="$(amixer -c "$num" cget numid=31 2>&1)"
             if echo "$probe" | grep -q 'numid=31'; then
                 for id in 31 3; do
-                    v="$(amixer -c 0 cget numid=$id 2>/dev/null | grep -o 'values=[0-9]*' | head -1)"
+                    v="$(amixer -c "$num" cget numid=$id 2>/dev/null | grep -o 'values=[0-9]*' | head -1)"
                     echo "   HT5010 numid=$id: ${v:-?}（应为 values=0）"
                 done
             else
-                echo "   （未检测到 HT5010 控件 或 声卡不可访问：$(echo "$probe" | head -1)）"
+                echo "   （未检测到 HT5010 控件 或 声卡不可访问）"
             fi
         else
             echo "   （未装 alsa-utils，无法读 HT5010 路由）"
         fi ;;
     test)
+        [ "$(id -u)" = 0 ] || { echo "播测试音需要 root：sudo audio-switch test"; exit 1; }
         if command -v mpv >/dev/null 2>&1; then
             mpv --no-config --vo=null --ao=alsa --audio-device=alsa/default \
                 --msg-level=ao=no 'av://lavfi:sine=frequency=1000:duration=3' 2>/dev/null \
@@ -929,16 +984,19 @@ case "${1-}" in
         fi ;;
     *)
         echo "用法:"
-        echo "  audio-switch list   # 列出声卡（卡号/名字，选出口前先看）"
-        echo "  audio-switch 3.5    # 切 3.5mm（按名字匹配板载 codec，自动补 HT5010 路由）"
-        echo "  audio-switch hdmi   # 切 HDMI（排除 HDMI-IN，不会误切输入卡）"
-        echo "  audio-switch spdif  # 切 SPDIF"
-        echo "  audio-switch status # 查看当前出口与路由"
-        echo "  audio-switch test   # 播 3 秒测试音验证"
+        echo "  sudo audio-switch 3.5     # 3.5mm 耳机（codec 卡，自动补 HT5010 路由）"
+        echo "  sudo audio-switch hdmi    # HDMI-0"
+        echo "  sudo audio-switch hdmi1   # HDMI-1"
+        echo "  sudo audio-switch dp      # DP / USB-C"
+        echo "  sudo audio-switch spdif   # S/PDIF"
+        echo "  audio-switch list         # 候选声卡与播放能力"
+        echo "  audio-switch status       # 当前默认出口与路由"
+        echo "  sudo audio-switch test    # 播 3 秒测试音"
         exit 1 ;;
 esac
 AUDIOSWEOF
 chmod +x "$R/usr/local/bin/audio-switch"
+dnf_install_loose alsa-utils
 
 info "USB 自动挂载(udev+开机 service)、audio-switch 已写入 /usr/local/bin"
 
@@ -1008,32 +1066,205 @@ KOEOF
 fi
 
 # ---------------------------------------------------------------------------
-# 7.6 音频默认项纠偏（仅桌面镜像，PulseAudio 栈）
-# CM3588 实测两坑（思路移植自 armbian cm3588-nas-hdmi-audio-guide §7，栈换成 PA 等价实现）：
-#   ① 默认 sink 开机错挂 dp0（USB-C 口常无头）→ 插着线的 HDMI 座无声；
-#   ② rt5616 3.5mm 插孔检测把 output 判 available=no → 3.5mm 出口整个消失。
-# 纠偏脚本经 XDG autostart 每次登录跑一遍：只纠上述两个错判，不抢用户正在用的其它口。
+# 7.6 音频友好命名 + PulseAudio profile 固化（仅桌面镜像）
+# 参照姊妹仓 armbian-custom-builds/docs/cm3588-nas-hdmi-audio-guide.md §7，栈换成
+# openEuler 的 PulseAudio + UKUI 等价实现：
+#   · 友好命名：udev ENV{SOUND_DESCRIPTION} 正是 PA module-udev-detect 读取的属性
+#     （Armbian 扩展注释实测确认：PipeWire/WirePlumber 不读它，PA 读它）。
+#     开机 oneshot 按 /sys/class/sound/card* 的 ID_PATH 现场枚举生成规则，换板/换内核
+#     卡号变化都不受影响；USB 声卡按 VID + ID_MODEL 命名。
+#   · profile 固化：rt5616 双工 codec 钉含输出 profile（防插孔检测退化成「仅输入」），
+#     HDMI/DP 数字口钉 output:stereo-fallback（防空闲口掉 off），默认设备只纠 dp0 错挂、
+#     不抢用户正在用的口。
+#   · UKUI 自带音量 applet，无需 Armbian §7.3 的 XFCE/xfconf 注入；补装 pavucontrol
+#     供图形化切换输出。
 # ---------------------------------------------------------------------------
 if [ "$MEDIA_ONLY" = 0 ]; then
-log "音频默认项纠偏（PulseAudio）"
-mkdir -p "$R/usr/local/bin"
+log "音频友好命名 + profile 固化（PulseAudio）"
+mkdir -p "$R/usr/local/sbin" "$R/usr/local/bin" "$R/etc/systemd/system/multi-user.target.wants"
+
+cat > "$R/usr/local/sbin/rk-audio-names.sh" <<'AUDIONAMES'
+#!/usr/bin/env bash
+# rk-audio-names —— 按 ID_PATH 给 RK35xx 声卡起友好名字（由 rk-audio-names.service 调用）
+# 生成 /etc/udev/rules.d/90-rk-audio-names.rules：ENV{SOUND_DESCRIPTION} 由
+# PulseAudio 的 module-udev-detect 消费，桌面音量面板据此显示中文名。
+# 识别不了的声卡原样保留；任何一步失败都只记日志并成功退出，绝不阻断开机。
+set -u
+UDEV_RULES=/etc/udev/rules.d/90-rk-audio-names.rules
+WAIT_CARD=${WAIT_CARD:-15}
+
+log() {
+    printf 'rk-audio-names: %s\n' "$*"
+    logger -t rk-audio-names -- "$*" 2>/dev/null || true
+}
+
+# 关键字 → 友好名，顺序有意义：hdmiin 必须先于 hdmi0/hdmi1/hdmi 命中。
+# 3.5mm 字样必须保留（面板里一屏 HDMI/DP 时靠它认出绿色耳机口）。
+# 与 audio-switch 的 label_of 措辞一致。
+friendly_name() {
+    case "$1" in
+        *hdmiin*|*hdmirx*|*hdmi-rx*|*hdmi_rx*)          echo "HDMI-IN 音频输入" ;;
+        *hdmi0*)                                        echo "HDMI-0 音频输出" ;;
+        *hdmi1*)                                        echo "HDMI-1 音频输出" ;;
+        *it6621*)                                       echo "HDMI(IT6621 桥) 音频输出" ;;
+        *hdmi*)                                         echo "HDMI 音频输出" ;;
+        *dp0*|*dp1*|*dp2*|*usbdp*)                      echo "DP(USB-C) 音频输出" ;;
+        *edp*)                                          echo "eDP 音频输出" ;;
+        *spdif*)                                        echo "S/PDIF 音频输出" ;;
+        *es7243*|*linein*|*line-in*|*pdm-mic*)          echo "线路/麦克风输入（采集）" ;;
+        *ms4344*)                                       echo "3.5mm 耳机输出（占位无声）" ;;
+        *ht5010*)                                       echo "3.5mm 耳机输出" ;;
+        *rt5616*|*es8388*|*es8328*|*es8316*|*es8323*|*wm8960*) echo "3.5mm 耳机输出/麦克风输入" ;;
+        *rk809*|*rk817*|*rk816*)                        echo "3.5mm 耳机输出/麦克风输入（PMIC codec）" ;;
+        *codec*|*headphone*)                            echo "3.5mm 耳机输出/麦克风输入" ;;
+        *)                                              echo "" ;;
+    esac
+}
+
+is_dual_codec() {
+    case "$1" in
+        *rt5616*|*es8388*|*es8328*|*es8316*|*es8323*|*wm8960*) return 0 ;;
+        *rk809*|*rk817*|*rk816*)                     return 0 ;;
+        *codec*|*headphone*)                         return 0 ;;
+        *)                                           return 1 ;;
+    esac
+}
+
+# 纯数字输出口（排除 hdmiin 采集卡）
+is_digital_out() {
+    case "$1" in
+        *hdmiin*|*hdmirx*|*hdmi-rx*|*hdmi_rx*) return 1 ;;
+        *hdmi*)                                return 0 ;;
+        *it6621*)                              return 0 ;;
+        *dp0*|*dp1*|*dp2*|*usbdp*|*edp*)       return 0 ;;
+        *spdif*)                               return 0 ;;
+        *)                                     return 1 ;;
+    esac
+}
+
+# 声卡由内核注册，可能晚于本服务
+for _ in $(seq 1 "$WAIT_CARD"); do
+    [ -n "$(ls -d /sys/class/sound/card[0-9]* 2>/dev/null)" ] && break
+    sleep 1
+done
+
+UDEV_LINES=(); PROFILES=(); found=0
+for card in /sys/class/sound/card[0-9]*; do
+    [ -e "$card" ] || continue
+    props=$(udevadm info --query=property --path="$card" 2>/dev/null)
+    idpath=$(printf '%s\n' "$props" | sed -n 's/^ID_PATH=//p' | head -1)
+    [ -n "$idpath" ] || continue
+    desc=$(friendly_name "$idpath")
+    [ -n "$desc" ] || continue
+    found=1
+    log "  $(basename "$card") ID_PATH=$idpath → $desc"
+    UDEV_LINES+=("SUBSYSTEM==\"sound\", ENV{ID_PATH}==\"$idpath\", ENV{SOUND_DESCRIPTION}=\"$desc\"")
+    if is_dual_codec "$idpath" || is_digital_out "$idpath"; then
+        PROFILES+=("$idpath")
+    fi
+done
+
+# USB 声卡（扩展坞 DAC / USB 耳机）：PipeWire 与 PA 都按 ID_BUS=usb 识别，
+# 用 ID_MODEL 作描述；去掉会破坏 udev 引号结构的字符。
+for card in /sys/class/sound/card[0-9]*; do
+    [ -e "$card" ] || continue
+    props=$(udevadm info --query=property --path="$card" -a 2>/dev/null)
+    bus=$(printf '%s\n' "$props" | sed -n 's/^ID_BUS=//p' | head -1)
+    [ "$bus" = "usb" ] || continue
+    model=$(printf '%s\n' "$props" | sed -n 's/^ID_MODEL=//p' | head -1)
+    [ -n "$model" ] || model="USB 音频设备"
+    model=$(printf '%s' "$model" | tr -d '"\\\n\r')
+    desc="USB 音频：$model"
+    idpath=$(printf '%s\n' "$props" | sed -n 's/^ID_PATH=//p' | head -1)
+    found=1
+    log "  $(basename "$card") USB → $desc"
+    [ -n "$idpath" ] && UDEV_LINES+=("SUBSYSTEM==\"sound\", ENV{ID_PATH}==\"$idpath\", ENV{SOUND_DESCRIPTION}=\"$desc\"")
+done
+
+if [ "$found" != 1 ]; then
+    log "没有识别到可命名的声卡，保持原样"
+    exit 0
+fi
+
+# profile 固化表：开机时 PulseAudio 还没起，落盘给 rk-audio-fix.sh 读取
+if [ ${#PROFILES[@]} -gt 0 ]; then
+    printf '%s\n' "${PROFILES[@]}" > /etc/rk-audio-output-profiles.list
+    chmod 644 /etc/rk-audio-output-profiles.list
+else
+    rm -f /etc/rk-audio-output-profiles.list
+fi
+
+# 内容一致就不回写：重复开机是 no-op，也不会无谓重载 udev / 重启音频栈
+tmp=$(mktemp) || exit 0
+{
+    echo "# 由 rk-audio-names 生成：RK35xx 声卡友好命名（PulseAudio 读 SOUND_DESCRIPTION）"
+    printf '%s\n' "${UDEV_LINES[@]}"
+} > "$tmp"
+mkdir -p "$(dirname "$UDEV_RULES")"
+if [ -f "$UDEV_RULES" ] && cmp -s "$tmp" "$UDEV_RULES"; then
+    rm -f "$tmp"
+    log "声卡命名无变化"
+    exit 0
+fi
+cat "$tmp" > "$UDEV_RULES" && chmod 644 "$UDEV_RULES"
+rm -f "$tmp"
+udevadm control --reload 2>/dev/null || true
+udevadm trigger --subsystem-match=sound 2>/dev/null || true
+log "声卡友好命名已更新（${UDEV_RULES}）"
+exit 0
+AUDIONAMES
+chmod 755 "$R/usr/local/sbin/rk-audio-names.sh"
+
+cat > "$R/etc/systemd/system/rk-audio-names.service" <<'AUDIONAMESUNIT'
+[Unit]
+Description=Friendly names for RK35xx sound cards (PulseAudio udev rules)
+Documentation=https://github.com/xiaobao1980/armbian-custom-builds/blob/main/docs/cm3588-nas-hdmi-audio-guide.md
+After=systemd-udev-trigger.service local-fs.target
+Before=graphical.target display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rk-audio-names.sh
+TimeoutStartSec=60
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
+AUDIONAMESUNIT
+chmod 644 "$R/etc/systemd/system/rk-audio-names.service"
+# chroot 里没有 PID 1，systemctl enable 不可用 → 直接建 wants 软链
+ln -sfn "/etc/systemd/system/rk-audio-names.service" \
+    "$R/etc/systemd/system/multi-user.target.wants/rk-audio-names.service"
+
+# 会话内纠偏（PulseAudio 起来后才能 pactl）：profile 固化 + dp0 错挂重定向
 cat > "$R/usr/local/bin/rk-audio-fix.sh" <<'AUDEOF'
 #!/bin/bash
-# CM3588 音频默认项纠偏（PulseAudio 版，思路参照 armbian cm3588-nas-hdmi-audio-guide §7）
-# 1) rt5616 插孔检测把 output 判 available=no 时强制回含输出 profile；
+# CM3588/RK35xx 音频默认项纠偏（PulseAudio 版，参照 cm3588-nas-hdmi-audio-guide.md §7.1）
+# 1) 按 /etc/rk-audio-output-profiles.list 把 3.5mm 双工 codec 与 HDMI/DP 数字口
+#    钉在含输出的 profile，杜绝 rt5616 退化成「仅输入」或数字口掉 off；
 # 2) 默认 sink 落在无头的 dp0 时，按 DRM 实际连接重定向到插了线的 HDMI 座。
 # 只纠偏、不抢用户正在用的其它口。
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-# autostart 可能早于 pulseaudio 起来：等 socket 最多 60s，等声卡最多再 30s
 n=0
 while [ ! -S "$XDG_RUNTIME_DIR/pulse/native" ] && [ "$n" -lt 60 ]; do n=$((n+1)); sleep 1; done
 [ -S "$XDG_RUNTIME_DIR/pulse/native" ] || exit 0
-n=0
-while [ "$n" -lt 30 ]; do pactl list cards short 2>/dev/null | grep -q rt5616 && break; n=$((n+1)); sleep 1; done
-pactl list cards short 2>/dev/null | grep -q rt5616 || exit 0
-if ! pactl list sinks short | grep -q rt5616; then
-  pactl set-card-profile alsa_card.platform-rt5616-sound output:stereo-fallback
+
+# 从 pactl list cards short 按 ID_PATH 片段取真实卡名（避免写死卡号）
+pa_card_of() {
+    # pactl list cards short 是 tab 分隔且带前导 tab，别按固定列号取；整行匹配 ID_PATH 取末列
+    pactl list cards short 2>/dev/null | awk -v k="$1" 'index($0,k){print $NF; exit}'
+}
+
+if [ -f /etc/rk-audio-output-profiles.list ]; then
+    while IFS= read -r idpath; do
+        [ -n "$idpath" ] || continue
+        cname=$(pa_card_of "$idpath") || continue
+        [ -n "$cname" ] || continue
+        pactl set-card-profile "$cname" output:stereo-fallback 2>/dev/null || true
+    done < /etc/rk-audio-output-profiles.list
 fi
+
 def="$(pactl info | awk -F': ' '/Default Sink/{print $2}')"
 if [ "$def" = "alsa_output.platform-dp0-sound.stereo-fallback" ]; then
   if [ "$(cat /sys/class/drm/card0-HDMI-A-1/status 2>/dev/null)" = connected ]; then
@@ -1049,14 +1280,17 @@ cat > "$R/etc/xdg/autostart/rk-audio-fix.desktop" <<'ADSK'
 [Desktop Entry]
 Type=Application
 Name=RK Audio Fix
-Comment=纠偏 PulseAudio 默认出口与 3.5mm profile（幂等）
+Comment=固化 PulseAudio 含输出 profile 与默认出口纠偏（幂等）
 Exec=/usr/local/bin/rk-audio-fix.sh
 Terminal=false
 NoDisplay=true
 X-GNOME-Autostart-Phase=Applications
 ADSK
 chmod 644 "$R/etc/xdg/autostart/rk-audio-fix.desktop"
-info "rk-audio-fix.sh + autostart 已写（登录会话内纠偏 dp0 错挂与 rt5616 profile，幂等）"
+
+# UKUI 自带音量 applet；pavucontrol 提供图形化输出设备切换，装不上不阻断构建
+dnf_install_loose pavucontrol
+info "rk-audio-names.service + rk-audio-fix.sh + autostart 已写（友好命名 + profile 固化）"
 fi
 
 # ---------------------------------------------------------------------------
