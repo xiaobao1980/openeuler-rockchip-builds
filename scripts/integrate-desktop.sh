@@ -1252,8 +1252,8 @@ while [ ! -S "$XDG_RUNTIME_DIR/pulse/native" ] && [ "$n" -lt 60 ]; do n=$((n+1))
 
 # 从 pactl list cards short 按 ID_PATH 片段取真实卡名（避免写死卡号）
 pa_card_of() {
-    # pactl list cards short 是 tab 分隔且带前导 tab，别按固定列号取；整行匹配 ID_PATH 取末列
-    pactl list cards short 2>/dev/null | awk -v k="$1" 'index($0,k){print $NF; exit}'
+    # 实测格式：<index>\t<alsa_card.<ID_PATH>>\t<driver>；卡名是第 2 列，末列是驱动名
+    pactl list cards short 2>/dev/null | awk -F'\t' -v k="$1" 'index($2,k){print $2; exit}'
 }
 
 if [ -f /etc/rk-audio-output-profiles.list ]; then
