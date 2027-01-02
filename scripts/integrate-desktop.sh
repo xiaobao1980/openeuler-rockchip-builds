@@ -1169,6 +1169,10 @@ fi
 #   · profile 固化：rt5616 双工 codec 钉含输出 profile（防插孔检测退化成「仅输入」），
 #     HDMI/DP 数字口钉 output:stereo-fallback（防空闲口掉 off），默认设备只纠 dp0 错挂、
 #     不抢用户正在用的口。
+#   · RT5616 耳机通路初始化：vendor 6.1 下 RT5616 复位后 HPO 输入源开关全 off，
+#     PA 默认 sink 已指向 3.5mm、Sink 进 RUNNING 仍完全无声；开机 oneshot 在
+#     alsa-restore.service 之后按声卡 id 现算卡号打开 DAC→HPO 通路（2027-01-02
+#     在 .241 实测 14 项全应用、左右声道出声）。
 #   · UKUI 自带音量 applet，无需 Armbian §7.3 的 XFCE/xfconf 注入；补装 pavucontrol
 #     供图形化切换输出。
 # ---------------------------------------------------------------------------
@@ -1381,9 +1385,106 @@ X-GNOME-Autostart-Phase=Applications
 ADSK
 chmod 644 "$R/etc/xdg/autostart/rk-audio-fix.desktop"
 
+# RT5616 3.5mm 耳机通路初始化（开机 oneshot，在 alsa-restore 之后补 codec 内部路由）
+# 参照姊妹仓 armbian-custom-builds/common/extensions/rt5616-audio-route.sh；
+# 只动 amixer 控件名，按 /sys/class/sound/card*/id=realtekrt5616co 现算卡号，
+# 没贴 RT5616 的板子自动跳过（不误报成功）；HP Playback Switch 空闲时 off 属 ACP 正常行为。
+cat > "$R/usr/local/sbin/rt5616-audio-init.sh" <<'RT5616INIT'
+#!/usr/bin/env bash
+# rt5616-audio-init —— 打开 RT5616 的 DAC→HPO 通路（由 rt5616-audio-init.service 调用）
+# 只动 codec 内部路由与音量，不抢 PCM、不碰 PulseAudio；任何一步失败都只记日志并成功退出。
+set -u
+CARD_ID_NAME=${CARD_ID_NAME:-realtekrt5616co}
+WAIT_CARD=${WAIT_CARD:-15}
+CONTROLS=(
+    "DAC MIXL INF1 Switch=on"
+    "DAC MIXR INF1 Switch=on"
+    "Stereo DAC MIXL DAC L1 Switch=on"
+    "Stereo DAC MIXR DAC R1 Switch=on"
+    "DAC1 Playback Volume=175,175"
+    "HPO MIX DAC1 Switch=on"
+    "HPO MIX HPVOL Switch=on"
+    "HPVOL Playback Switch=on,on"
+    "HP Playback Switch=on,on"
+    "HP Playback Volume=31,31"
+    "OUT MIXL DAC L1 Switch=on"
+    "OUT MIXR DAC R1 Switch=on"
+    "OUT Playback Switch=on,on"
+    "OUT Playback Volume=31,31"
+)
+
+log() {
+    printf 'rt5616-audio-init: %s\n' "$*"
+    logger -t rt5616-audio-init -- "$*" 2>/dev/null || true
+}
+
+for _ in $(seq 1 "$WAIT_CARD"); do
+    [ -n "$(grep -lx "$CARD_ID_NAME" /sys/class/sound/card[0-9]*/id 2>/dev/null)" ] && break
+    sleep 1
+done
+
+CARD=""
+for c in /sys/class/sound/card[0-9]*; do
+    [ "$(cat "$c/id" 2>/dev/null)" = "$CARD_ID_NAME" ] || continue
+    CARD=${c##*/card}
+    break
+done
+if [ -z "$CARD" ]; then
+    log "没有 $CARD_ID_NAME 声卡（本板没贴 RT5616 或驱动没起来），不做任何事"
+    exit 0
+fi
+log "使用 card$CARD ($CARD_ID_NAME)"
+
+applied=0 skipped=0
+for kv in "${CONTROLS[@]}"; do
+    name=${kv%%=*}
+    value=${kv#*=}
+    if ! amixer -c "$CARD" cget name="$name" >/dev/null 2>&1; then
+        skipped=$((skipped + 1))
+        continue
+    fi
+    if amixer -c "$CARD" cset name="$name" "$value" >/dev/null 2>&1; then
+        applied=$((applied + 1))
+    else
+        log "  cset 失败：$name=$value（声卡可能被独占）"
+        skipped=$((skipped + 1))
+    fi
+done
+
+hpodac=$(amixer -c "$CARD" cget name='HPO MIX DAC1 Switch' 2>/dev/null | sed -n 's/.*: values=//p')
+hpvolmix=$(amixer -c "$CARD" cget name='HPO MIX HPVOL Switch' 2>/dev/null | sed -n 's/.*: values=//p')
+if [ "$hpodac" != on ] && [ "$hpvolmix" != on ]; then
+    log "警告：HPO 的两个输入源都还是 off（DAC1=$hpodac HPVOL=$hpvolmix），3.5 大概率仍无声"
+else
+    log "耳机通路已开启（HPO MIX DAC1=$hpodac HPO MIX HPVOL=$hpvolmix；设置 $applied 项、跳过 $skipped 项）"
+fi
+exit 0
+RT5616INIT
+chmod 755 "$R/usr/local/sbin/rt5616-audio-init.sh"
+
+cat > "$R/etc/systemd/system/rt5616-audio-init.service" <<'RT5616UNIT'
+[Unit]
+Description=RT5616 3.5mm headphone route init
+After=sound.target local-fs.target alsa-restore.service
+Wants=sound.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rt5616-audio-init.sh
+TimeoutStartSec=60
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
+RT5616UNIT
+chmod 644 "$R/etc/systemd/system/rt5616-audio-init.service"
+ln -sfn "/etc/systemd/system/rt5616-audio-init.service" \
+    "$R/etc/systemd/system/multi-user.target.wants/rt5616-audio-init.service"
+
 # UKUI 自带音量 applet；pavucontrol 提供图形化输出设备切换，装不上不阻断构建
 dnf_install_loose pavucontrol
-info "rk-audio-names.service + rk-audio-fix.sh + autostart 已写（友好命名 + profile 固化）"
+info "rk-audio-names.service + rt5616-audio-init.service + rk-audio-fix.sh + autostart 已写（友好命名 + 3.5 通路 + profile 固化）"
 fi
 
 # ---------------------------------------------------------------------------
