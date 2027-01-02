@@ -1407,20 +1407,46 @@ if [ -f /etc/rk-audio-output-profiles.list ]; then
 fi
 
 def="$(pactl info | awk -F': ' '/Default Sink/{print $2}')"
-if [ "$def" = "alsa_output.platform-dp0-sound.stereo-fallback" ]; then
-  if [ "$(cat /sys/class/drm/card0-HDMI-A-1/status 2>/dev/null)" = connected ]; then
-    pactl set-default-sink alsa_output.platform-hdmi0-sound.stereo-fallback
-  elif [ "$(cat /sys/class/drm/card0-HDMI-A-2/status 2>/dev/null)" = connected ]; then
-    pactl set-default-sink alsa_output.platform-hdmi1-sound.stereo-fallback
-  fi
-fi
 
 # 3) HDMI 口 ↔ sink 对齐（换线/热插后默认 sink 可能仍指未插线的口 → 无声）：
 #    A-1 = platform-hdmi0-sound，A-2 = platform-hdmi1-sound。
 #    只纠偏「默认 sink 是数字口（dp0/hdmi0/hdmi1）但当前没接线的 HDMI 口」，
 #    用户主动选的 3.5mm（rt5616）不动。
+#    EDID 音频能力校验：内核 dw-hdmi-qp 不导出 ELD/Jack，PulseAudio 侧 port
+#    availability 恒为 unknown，无法自己判断显示器是否带音频；这里直接读
+#    /sys/class/drm/card0-HDMI-A-N/edid，看 CEA-861 扩展块的 Basic Audio 位
+#    （flags bit6）或 Audio Data Block（tag=1）。屏明确不支持音频（DVI 转接 /
+#    纯显示屏）时不把默认 sink 切到该 HDMI 口；EDID 读不到/无 CEA 块时返回
+#    未知，按原逻辑（connected 即可切）保守处理。
+edid_has_audio() {
+  local f="/sys/class/drm/card0-HDMI-A-$1/edid"
+  [ -r "$f" ] || return 2
+  local b=() line x
+  while read -r line; do
+    for x in $line; do b+=("$((16#$x))"); done
+  done < <(od -An -tx1 -v "$f" 2>/dev/null)
+  [ "${#b[@]}" -ge 128 ] || return 2
+  [ "${b[0]}" -eq 0 ] && [ "${b[1]}" -eq 255 ] && [ "${b[7]}" -eq 0 ] || return 2
+  local off=128 h tag len i end
+  while [ "$off" -lt "${#b[@]}" ]; do
+    if [ "${b[$off]}" -eq 2 ]; then
+      [ $(( (${b[$((off+3))]} >> 6) & 1 )) -eq 1 ] && return 0
+      end=$(( off + b[off+2] )); [ "$end" -gt "${#b[@]}" ] && end=${#b[@]}
+      i=$(( off + 4 ))
+      while [ "$i" -lt "$end" ]; do
+        h=${b[$i]}; tag=$(( (h >> 5) & 7 )); len=$(( h & 31 ))
+        [ "$tag" -eq 1 ] && [ "$len" -gt 0 ] && return 0
+        i=$(( i + 1 + len ))
+      done
+    fi
+    off=$(( off + 128 ))
+  done
+  return 1
+}
+
 hdmi_sink_for() {
   [ "$(cat "/sys/class/drm/card0-HDMI-A-$1/status" 2>/dev/null)" = connected ] || return 1
+  edid_has_audio "$1"; [ $? -eq 1 ] && return 1
   case "$1" in
     1) echo alsa_output.platform-hdmi0-sound.stereo-fallback ;;
     2) echo alsa_output.platform-hdmi1-sound.stereo-fallback ;;
