@@ -1498,6 +1498,65 @@ dnf_install_loose pavucontrol
 info "rk-audio-names.service + rt5616-audio-init.service + rk-audio-fix.sh + autostart 已写（友好命名 + 3.5 通路 + profile 固化）"
 fi
 
+# 7.7 双 HDMI 并排扩展布局（X11/UKUI 会话 autostart，幂等 + 热插拔监听）
+# CM3588-NAS 双 HDMI 热插时，UKUI 会把后接入屏设为 primary 并放到 y=1080，
+# 但 Screen 0 仍停在 1920x1080，副屏落在虚拟屏之外 → 内核 vp0/vp1 都已 enable 却黑屏。
+# 两屏都 connected 时显式并排 3840x1080（各 1920x1080），单屏时不改动。
+if [ "$MEDIA_ONLY" = 0 ]; then
+cat > "$R/usr/local/bin/rk-dual-display.sh" <<'DDAEOF'
+#!/usr/bin/env bash
+# rk-dual-display —— 双 HDMI 并排扩展布局（XDG autostart，幂等 + 热插监听）
+set -u
+command -v xrandr >/dev/null 2>&1 || exit 0
+[ -n "${DISPLAY:-}" ] || exit 0
+
+sig() { cat /sys/class/drm/card0-HDMI-A-1/status /sys/class/drm/card0-HDMI-A-2/status 2>/dev/null | tr '\n' ':'; }
+
+apply() {
+  local q
+  q="$(xrandr --query 2>/dev/null)" || return 0
+  printf '%s\n' "$q" | grep -qE '^HDMI-1[[:space:]]+connected' || return 0
+  printf '%s\n' "$q" | grep -qE '^HDMI-2[[:space:]]+connected' || return 0
+  printf '%s\n' "$q" | grep -qE '^Screen 0: .*current 3840 x 1080' &&
+    printf '%s\n' "$q" | grep -qE '^HDMI-1 connected primary 1920x1080\+0\+0' &&
+    printf '%s\n' "$q" | grep -qE '^HDMI-2 connected 1920x1080\+1920\+0' && return 0
+  xrandr --output HDMI-1 --mode 1920x1080 --pos 0x0 --primary 2>/dev/null || :
+  xrandr --output HDMI-2 --mode 1920x1080 --pos 1920x0 2>/dev/null || :
+  logger -t rk-dual-display '双 HDMI 并排：HDMI-1 primary +0+0，HDMI-2 +1920+0' 2>/dev/null || :
+}
+
+apply
+# 轻量热插监听（单实例，每 3 秒比对 connector 状态签名，变化时延迟 2s 重排）
+(
+  LOCK="${XDG_RUNTIME_DIR:-/tmp}/rk-dual-display.lock"
+  exec 9>"$LOCK" 2>/dev/null || exit 0
+  flock -n 9 || exit 0
+  last="$(sig)"
+  while sleep 3; do
+    now="$(sig)"
+    [ "$now" = "$last" ] && continue
+    last="$now"
+    sleep 2
+    apply
+  done
+) </dev/null >/dev/null 2>&1 &
+DDAEOF
+chmod 755 "$R/usr/local/bin/rk-dual-display.sh"
+mkdir -p "$R/etc/xdg/autostart"
+cat > "$R/etc/xdg/autostart/rk-dual-display.desktop" <<'DDD'
+[Desktop Entry]
+Type=Application
+Name=RK Dual Display
+Comment=双 HDMI 并排扩展布局（幂等 + 热插监听）
+Exec=/usr/local/bin/rk-dual-display.sh
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-Phase=Applications
+DDD
+chmod 644 "$R/etc/xdg/autostart/rk-dual-display.desktop"
+info "rk-dual-display.sh + autostart 已写（双 HDMI 并排 3840x1080 + 热插监听）"
+fi
+
 # ---------------------------------------------------------------------------
 # 8. 设为图形界面默认启动 + 启用 lightdm —— media-only 跳过（headless 保持 multi-user.target）
 # ---------------------------------------------------------------------------
