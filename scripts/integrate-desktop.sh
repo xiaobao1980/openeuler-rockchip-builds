@@ -1559,11 +1559,13 @@ fi
 # 7.7 双 HDMI 并排扩展布局（X11/UKUI 会话 autostart，幂等 + 热插拔监听）
 # CM3588-NAS 双 HDMI 热插时，UKUI 会把后接入屏设为 primary 并放到 y=1080，
 # 但 Screen 0 仍停在 1920x1080，副屏落在虚拟屏之外 → 内核 vp0/vp1 都已 enable 却黑屏。
-# 两屏都 connected 时显式并排 3840x1080（各 1920x1080），单屏时不改动。
+# 两屏都 connected 时显式并排 3840x1080（各 1920x1080）。
+# 单屏热插/换口时 Xorg modesetting 不会把 primary 迁到新接入的 output，旧口已 disconnected
+# 仍占 CRTC → 新屏无信号（2027-01-02 .241 热换口实测），显式切到唯一 connected 的口 4K60。
 if [ "$MEDIA_ONLY" = 0 ]; then
 cat > "$R/usr/local/bin/rk-dual-display.sh" <<'DDAEOF'
 #!/usr/bin/env bash
-# rk-dual-display —— 双 HDMI 并排扩展布局（XDG autostart，幂等 + 热插监听）
+# rk-dual-display —— 双 HDMI 并排扩展 + 单屏换口热切（XDG autostart，幂等 + 热插监听）
 set -u
 command -v xrandr >/dev/null 2>&1 || exit 0
 [ -n "${DISPLAY:-}" ] || exit 0
@@ -1571,16 +1573,30 @@ command -v xrandr >/dev/null 2>&1 || exit 0
 sig() { cat /sys/class/drm/card0-HDMI-A-1/status /sys/class/drm/card0-HDMI-A-2/status 2>/dev/null | tr '\n' ':'; }
 
 apply() {
-  local q
+  local q c1 c2 on off
   q="$(xrandr --query 2>/dev/null)" || return 0
-  printf '%s\n' "$q" | grep -qE '^HDMI-1[[:space:]]+connected' || return 0
-  printf '%s\n' "$q" | grep -qE '^HDMI-2[[:space:]]+connected' || return 0
-  printf '%s\n' "$q" | grep -qE '^Screen 0: .*current 3840 x 1080' &&
-    printf '%s\n' "$q" | grep -qE '^HDMI-1 connected primary 1920x1080\+0\+0' &&
-    printf '%s\n' "$q" | grep -qE '^HDMI-2 connected 1920x1080\+1920\+0' && return 0
-  xrandr --output HDMI-1 --mode 1920x1080 --pos 0x0 --primary 2>/dev/null || :
-  xrandr --output HDMI-2 --mode 1920x1080 --pos 1920x0 2>/dev/null || :
-  logger -t rk-dual-display '双 HDMI 并排：HDMI-1 primary +0+0，HDMI-2 +1920+0' 2>/dev/null || :
+  printf '%s\n' "$q" | grep -qE '^HDMI-1[[:space:]]+connected' && c1=1 || c1=0
+  printf '%s\n' "$q" | grep -qE '^HDMI-2[[:space:]]+connected' && c2=1 || c2=0
+  if [ "$c1" = 1 ] && [ "$c2" = 1 ]; then
+    printf '%s\n' "$q" | grep -qE '^Screen 0: .*current 3840 x 1080' &&
+      printf '%s\n' "$q" | grep -qE '^HDMI-1 connected primary 1920x1080\+0\+0' &&
+      printf '%s\n' "$q" | grep -qE '^HDMI-2 connected 1920x1080\+1920\+0' && return 0
+    xrandr --output HDMI-1 --mode 1920x1080 --pos 0x0 --primary 2>/dev/null || :
+    xrandr --output HDMI-2 --mode 1920x1080 --pos 1920x0 2>/dev/null || :
+    logger -t rk-dual-display '双 HDMI 并排：HDMI-1 primary +0+0，HDMI-2 +1920+0' 2>/dev/null || :
+    return 0
+  fi
+  # 单屏：只在一个口 connected 时处理；两屏都断直接返回
+  if [ "$c1" = 1 ]; then on=HDMI-1; off=HDMI-2
+  elif [ "$c2" = 1 ]; then on=HDMI-2; off=HDMI-1
+  else return 0; fi
+  # 唯一 connected 的口已是 primary → 视为已就绪（尊重用户手动选的分辨率，不反复拉回 4K）
+  printf '%s\n' "$q" | grep -qE "^$on connected primary" && return 0
+  xrandr --output "$off" --off 2>/dev/null || :
+  xrandr --output "$on" --mode 3840x2160 --rate 60 --primary 2>/dev/null ||
+    xrandr --output "$on" --auto --primary 2>/dev/null ||
+    xrandr --output "$on" --mode 1920x1080 --primary 2>/dev/null || :
+  logger -t rk-dual-display "单屏换口：$on 启用 3840x2160@60 primary，$off 关闭" 2>/dev/null || :
 }
 
 audio_fix() {
@@ -1590,19 +1606,26 @@ audio_fix() {
 
 apply
 audio_fix
-# 轻量热插监听（单实例，每 3 秒比对 connector 状态签名，变化时延迟 2s 重排 + 复置音频）
+# 轻量热插监听（单实例，每 3 秒比对 connector 状态签名，变化时延迟 2s 重排 + 复置音频；
+# 另每 ~21 秒幂等兜底一次，防 DRM 已更新而 X 侧 query 晚一步导致漏判）
 (
   LOCK="${XDG_RUNTIME_DIR:-/tmp}/rk-dual-display.lock"
   exec 9>"$LOCK" 2>/dev/null || exit 0
   flock -n 9 || exit 0
   last="$(sig)"
+  n=0
   while sleep 3; do
     now="$(sig)"
-    [ "$now" = "$last" ] && continue
-    last="$now"
-    sleep 2
-    apply
-    audio_fix
+    if [ "$now" != "$last" ]; then
+      last="$now"
+      sleep 2
+      apply
+      audio_fix
+      n=0
+      continue
+    fi
+    n=$((n + 1))
+    if [ "$n" -ge 7 ]; then n=0; apply; fi
   done
 ) </dev/null >/dev/null 2>&1 &
 DDAEOF
@@ -1619,7 +1642,7 @@ NoDisplay=true
 X-GNOME-Autostart-Phase=Applications
 DDD
 chmod 644 "$R/etc/xdg/autostart/rk-dual-display.desktop"
-info "rk-dual-display.sh + autostart 已写（双 HDMI 并排 3840x1080 + 热插监听）"
+info "rk-dual-display.sh + autostart 已写（双 HDMI 并排 3840x1080 + 单屏换口自动切 4K60 + 热插监听）"
 fi
 
 # ---------------------------------------------------------------------------
