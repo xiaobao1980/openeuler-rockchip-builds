@@ -244,7 +244,9 @@ FF_CONF="--prefix=/usr/local --libdir=$FFMPEG_LIBDIR --enable-gpl --enable-versi
 --extra-cflags='-I/usr/local/include' \
 --extra-ldflags='-L/usr/local/lib -L/usr/local/lib64 -Wl,-rpath,$FFMPEG_LIBDIR' \
 --disable-doc --disable-debug --disable-ffplay"
-MPV_CONF="--prefix=/usr/local --buildtype=release $_X11 -Ddrm=enabled -Dwayland=disabled \
+# --sysconfdir=/etc：mpv 默认 read /usr/local/etc/mpv/mpv.conf，而配置写在 /etc/mpv/mpv.conf；
+# 不指定则整份配置（含 10bit 相关项）从未被读取（rkmpp-deb-scaffold 检测报告 §7.3）。
+MPV_CONF="--prefix=/usr/local --sysconfdir=/etc --buildtype=release $_X11 -Ddrm=enabled -Dwayland=disabled \
 -Dalsa=enabled -Dgpl=true -Dlibmpv=true -Dlua=disabled"
 
 # --- 源码级门（补丁 + 上游改版拦截）：命中与否都先跑 --------------------------
@@ -257,6 +259,17 @@ MPV_CONF="--prefix=/usr/local --buildtype=release $_X11 -Ddrm=enabled -Dwayland=
 #   再乘 2 反而让 planes[1].offset 与 linesize 全部错位：10bit 零拷贝偏蓝、拷回 imgutils.c
 #   断言/段错误（即当年 10bit 蓝屏的根因）。撤销后零拷贝导出帧与软解逐字节一致，保持上游原样。
 #   结论实测于 RK3588 vendor 6.1 + MPP ca9b2db9；换 SoC/内核需重验。
+# 【2027-01-02 移植 ffmpeg-rkmpp-copy-p010.patch】与 pitch 补丁无关的另一处上游缺口：
+#   hwcontext_rkmpp.c 的 transfer_get_formats 只报 sw_format（10bit 即 NV15），而 mpv 0.41
+#   的 fmt-conversion 无 AV_PIX_FMT_NV15 映射 → hwdec=rkmpp-copy 对 10bit 拷回协商必失败、
+#   静默回落软解（.241 实测 HEVC/VP9/AV1 10bit 全中此坑）。补丁在 sw=NV15 时把 P010 顶到
+#   拷回列表首位，并实现 15bpp→16bit 高位对齐解包（样本 <<6，按 map->linesize 跳行尾对齐）。
+#   来源：rkmpp-deb-scaffold/patches/ffmpeg-rkmpp-copy-p010.patch（REV 10 起生产启用）。
+cd "$SRC/ffmpeg-rockchip" && git apply --check "$HERE/ffmpeg-rkmpp-copy-p010.patch" \
+  || die "ffmpeg-rkmpp-copy-p010.patch 应用检查失败（上游已修或代码漂移，需人工核对）"
+log "应用 ffmpeg rkmpp 10bit 拷回 P010 补丁"
+( cd "$SRC/ffmpeg-rockchip" && git apply "$HERE/ffmpeg-rkmpp-copy-p010.patch" ) \
+  || die "ffmpeg-rkmpp-copy-p010.patch 应用失败"
 
 cd "$SRC/mpv" && git checkout "$MPV_TAG" 2>/dev/null
 log "应用 rkmpp 后端补丁"
@@ -299,7 +312,8 @@ media_cache_key() {
           printf 'di=%s\nmpp=%s\nrga=%s\nff=%s\nmpv=%s\nplb=%s\n' \
             "$(_sha libdisplay-info)" "$(_sha mpp)" "$(_sha rkrga)" \
             "$(_sha ffmpeg-rockchip)" "$(_sha mpv)" "$(_sha libplacebo)"
-          sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" 2>/dev/null
+          sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" \
+                    "$HERE/ffmpeg-rkmpp-copy-p010.patch" 2>/dev/null
           printf 'ff_conf=%s\nmpv_conf=%s\nmedia_only=%s\n' "$FF_CONF" "$MPV_CONF" "$MEDIA_ONLY"
           printf 'gcc=%s\nglibc=%s\nlibdrm=%s\n' \
             "$(cr 'gcc --version | head -1')" "$(cr 'ldd --version | head -1')" "$(cr 'pkg-config --modversion libdrm')"
@@ -413,7 +427,7 @@ info "MPP=$(cr 'pkg-config --modversion rockchip_mpp')"
   || die "rkrga 编译失败"
 info "RGA=$(cr 'pkg-config --modversion librga')"
 
-# 3.4 ffmpeg-rockchip（隔离到 FFMPEG_LIBDIR；10-bit pitch 补丁已于 2026-12-30 撤销）
+# 3.4 ffmpeg-rockchip（隔离到 FFMPEG_LIBDIR；错误 pitch 补丁已撤，10bit 拷回 P010 补丁已打）
 ( cd "$SRC/ffmpeg-rockchip"
   cr "export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig:/usr/local/share/pkgconfig:\$PKG_CONFIG_PATH; \
       cd /opt/rk-src/ffmpeg-rockchip && ./configure $FF_CONF && make -j\$(nproc) && make install" ) \
@@ -562,16 +576,20 @@ log "写 mpv.conf / udev / mpv-auto"
 mkdir -p "$R/etc/mpv"
 cat > "$R/etc/mpv/mpv.conf" <<'EOF'
 # RK35xx RKMPP 硬件加速配置（X11 / DRM headless 通用）
+# 配套：mpv 编译加 --sysconfdir=/etc，本文件才会被读取（SC 检测报告 §7.3）
 hwdec=rkmpp
 hwdec-codecs=all
 vo=gpu
-profile=fast
+gpu-api=opengl          # v0.41 默认可能走 Vulkan，panvk 在 RK35xx 不完整（SC 检测报告 §6）
+profile=fast            # 4K 流畅的关键，实测删掉必掉帧
 cache=yes
 cache-secs=60
 demuxer-max-bytes=50M
 sub-font-size=35
-# 10-bit(NV15) 内容必须降位为 NV12，否则黑屏；8-bit 近乎零成本
-vf=lavfi=[scale_rkrga=force_yuv=8bit]
+# 10bit(NV15) 硬解由 ffmpeg-rkmpp-copy-p010.patch（拷回 P010）+ 零拷贝 NV15 直出解决；
+# 不再全局挂 vf=lavfi=[scale_rkrga=force_yuv=8bit]：该滤镜是无 GPU KMS 直出的兜底，
+# RK3576 vendor 6.1 上在 mpv 滤镜图里建立失败（Disabling filter scale_rkrga.00），
+# 挂上反而劣化 10bit 播放；需要时走 MPV_AFBC 手动档，不进全局配置。
 EOF
 
 cat > "$R/etc/udev/rules.d/99-mpp.rules" <<'EOF'
@@ -1324,12 +1342,12 @@ info "集成后 rootfs: $(du -sh "$R" | cut -f1)"
 if [ "$MEDIA_ONLY" = 1 ]; then
   log "无桌面媒体栈集成完成（media-only）"
   info "模式: headless / mpv 后端: drm / 播放器入口: /usr/local/bin/mpv-auto（KMS 直控 + rkmpp）"
-  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / 10bit 零拷贝（无 pitch 补丁）"
+  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / 10bit 拷回 P010 补丁 + 零拷贝（无 pitch 补丁）"
 else
   log "桌面集成安装完成"
   _KIOSK_TAG=""
   [ "$KIOSK" = "1" ] && _KIOSK_TAG=" / kiosk=开"
   info "桌面环境: X11 → UKUI / autologin: $ADMIN_USER / 会话: ${DEF_SESSION:-无}$_KIOSK_TAG"
   info "mpv 后端: x11egl + drm（rkmpp 硬解，wayland 已移除）"
-  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / 10bit 零拷贝（无 pitch 补丁）"
+  info "ffmpeg-rockchip: $FFMPEG_TAG (libavcodec $FF_MAJ) / mpv: $MPV_TAG / 10bit 拷回 P010 补丁 + 零拷贝（无 pitch 补丁）"
 fi
