@@ -659,17 +659,32 @@ fi
 log "写 mpv.conf / udev / mpv-auto"
 mkdir -p "$R/etc/mpv"
 cat > "$R/etc/mpv/mpv.conf" <<'EOF'
-# RK35xx RKMPP 硬件加速配置（X11 / DRM headless 通用）
+# RK35xx RKMPP 硬件加速配置（X11 桌面 / DRM headless 通用）
 # 配套：mpv 编译加 --sysconfdir=/etc，本文件才会被读取（SC 检测报告 §7.3）
-hwdec=rkmpp
-hwdec-codecs=all
+# 参考：Qoder-CN/Video-hardware-acceleration/mpv-rk35xx.conf（自动探测版）
+#      剔除其无效项 wayland-edge-pixels（本版选项名只有 *-pointer/*-touch，且本构建禁用 wayland）
 vo=gpu
 gpu-api=opengl          # v0.41 默认可能走 Vulkan，panvk 在 RK35xx 不完整（SC 检测报告 §6）
+opengl-es=yes           # Mali G610/G52 直接走 GLES，省桌面 GL 兼容层（实测 GLES 3.1、dmabuf 走 GL_OES_EGL_image、性能相当）
+hwdec=rkmpp
+hwdec-codecs=all
 profile=fast            # 4K 流畅的关键，实测删掉必掉帧
+vd-lavc-dr=yes
 cache=yes
 cache-secs=60
 demuxer-max-bytes=50M
+demuxer-max-back-bytes=25M
+audio-buffer=0.2
+# 字幕/音轨：优先中文，外挂字幕自动匹配；sub-ass-override=force 统一用播放器样式（忽略 ASS 自带样式）
+slang=zh,chi,zho,eng
+alang=zh,eng
 sub-font-size=35
+sub-auto=fuzzy
+sub-ass-override=force
+# 播放行为
+force-window=immediate
+reset-on-next-file=pause
+save-position-on-quit=yes
 # HDR10(PQ)→SDR tone-mapping 是 GPU VO 在 4K@60 掉帧主因：同一片 4K@60 实测
 # HEVC HDR10 90M 默认丢 112 → clip 丢 8；AV1 HDR10 50M 默认丢 122 → clip 丢 63。
 # SDR 片源不受影响；代价是高光直接裁切、HDR 层次变弱。要保留 HDR 层次优先走
