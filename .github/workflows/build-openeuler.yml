@@ -84,14 +84,14 @@ on:
         required: false
         default: true
       media_cache:
-        description: "rkmpp 媒体栈预编译缓存（media-cache Release）：auto=命中秒装并验 / off=总是源码编 / refresh=强制重编并覆盖回填"
+        description: "rkmpp 媒体栈预编译缓存（由 build-media-cache.yml 独立生产，本流程只消费）：require/auto=下载校验（缺失自动触发生产流程并等待）/ off=本地直编调试（不回填）"
         type: choice
         required: false
-        default: auto
+        default: require
         options:
+          - "require"
           - "auto"
           - "off"
-          - "refresh"
 
 permissions:
   contents: write
@@ -190,8 +190,9 @@ jobs:
       #         顺序 mesa 在前：mpv 的 drm gpu-context 要链 mesa 的 EGL/GBM。
       INTEGRATE: "mesa,media"
       GH_TOKEN: ${{ github.token }}
-      # rkmpp 媒体栈预编译缓存（scripts/integrate-desktop.sh media_cache_*）
+      # rkmpp 媒体栈预编译缓存：由 build-media-cache.yml 独立生产，本流程只下载校验
       MEDIA_CACHE: ${{ inputs.media_cache }}
+      MEDIA_CACHE_AUTO_TRIGGER: "1"
     steps:
       - uses: actions/checkout@v4
 

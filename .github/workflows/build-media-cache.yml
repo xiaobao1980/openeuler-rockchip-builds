@@ -1,0 +1,153 @@
+name: Build rkmpp Media Stack Cache
+
+# ============================================================================
+# 独立生产 rkmpp 媒体栈预编译缓存（media-cache Release）
+#
+# 与镜像构建解耦：
+#   本流程在纯净 openEuler aarch64 rootfs 上现编 6 个组件（libdisplay-info /
+#   libplacebo / mpp / rkrga / ffmpeg-rockchip / mpv），过 media_stack_verify()
+#   后打包回填 media-cache Release。
+#   build-openeuler-desktop.yml 与 build-openeuler.yml 只下载校验，不再现编。
+#
+# 两种 profile 对应两把不同的缓存键（MPV_CONF / MEDIA_ONLY 不同）：
+#   desktop → MPV_X11=1, MEDIA_ONLY=0（build-openeuler-desktop.yml 消费）
+#   media   → MPV_X11=0, MEDIA_ONLY=1（build-openeuler.yml 消费）
+#
+# 触发：
+#   - workflow_dispatch：手工 / 消费端未命中时自动触发（传具体 profile）
+#   - workflow_call：供其他流程显式调用
+#   - push main（仅媒体栈相关路径变更）：自动刷新缓存键
+#   - schedule 每周一：跟踪 6 个上游组件 HEAD 变化
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      oe_version:
+        description: "openEuler 基础版本（决定 rootfs / gcc / glibc / libdrm 指纹，必须与消费端一致）"
+        type: choice
+        required: true
+        default: "24.03-LTS-SP4"
+        options:
+          - 24.03-LTS-SP4
+          - 24.03-LTS-SP3
+          - 24.03-LTS-SP2
+          - 24.03-LTS
+      profile:
+        description: "目标消费端：all=桌面+无桌面各一份 / desktop=仅桌面 / media=仅无桌面"
+        type: choice
+        required: true
+        default: "all"
+        options:
+          - "all"
+          - "desktop"
+          - "media"
+  workflow_call:
+    inputs:
+      oe_version:
+        type: string
+        required: false
+        default: "24.03-LTS-SP4"
+      profile:
+        type: string
+        required: false
+        default: "all"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-media-cache.yml"
+      - "scripts/build-media-cache.sh"
+      - "scripts/integrate-desktop.sh"
+      - "scripts/fetch-base-image.sh"
+      - "scripts/lib-dnf-repair.sh"
+      - "scripts/mpp.patch"
+      - "scripts/vd_lavc-rkmpp-drm.patch"
+      - "scripts/ffmpeg-rkmpp-copy-p010.patch"
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: media-cache-${{ inputs.oe_version || '24.03-LTS-SP4' }}-${{ inputs.profile || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 解析生产矩阵
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.mk.outputs.matrix }}
+      oe_version: ${{ steps.mk.outputs.oe_version }}
+    steps:
+      - name: 生成 profile 矩阵
+        id: mk
+        env:
+          PROFILE: ${{ inputs.profile || 'all' }}
+          OE_VER: ${{ inputs.oe_version || '24.03-LTS-SP4' }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            all)      list='["desktop","media"]' ;;
+            desktop)  list='["desktop"]' ;;
+            media)    list='["media"]' ;;
+            *) echo "::error::未知 profile=$PROFILE"; exit 1 ;;
+          esac
+          echo "matrix={\"profile\":$list}" >> "$GITHUB_OUTPUT"
+          echo "oe_version=$OE_VER" >> "$GITHUB_OUTPUT"
+          echo "生产矩阵: $list / openEuler=$OE_VER"
+
+  build:
+    name: 生产媒体栈缓存 (${{ matrix.profile }})
+    needs: prepare
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 架构断言
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          echo "runner: $arch / $(nproc) core / $(free -g | awk '/Mem:/{print $2}')G RAM / $(df -h / | awk 'NR==2{print $4}') free"
+          [ "$arch" = aarch64 ] || { echo "::error::需要 aarch64 runner"; exit 1; }
+
+      - name: 腾磁盘（arm runner 默认 ~14G，rootfs + 源码 + 编译峰值 ~10G）
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h / | tail -1
+
+      - name: 安装依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            xz-utils zstd e2fsprogs gdisk parted lvm2 rsync qemu-utils jq device-tree-compiler
+          for t in xz zstd qemu-img losetup vgchange rsync jq gh; do
+            printf '%-10s %s\n' "$t" "$(command -v $t || echo MISSING)"
+          done
+
+      - name: 生产并回填 media-cache
+        run: |
+          set -euo pipefail
+          sudo -E GH_TOKEN="$GH_TOKEN" GITHUB_TOKEN="$GITHUB_TOKEN" \
+            bash scripts/build-media-cache.sh "${{ needs.prepare.outputs.oe_version }}" "${{ matrix.profile }}"
+
+      - name: 核对回填资产
+        run: |
+          set -euo pipefail
+          echo "media-cache Release 资产（最近 8 个）："
+          gh release view media-cache --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets | sort_by(.createdAt) | reverse | .[0:8][] | "\(.name)  \(.size) B"'

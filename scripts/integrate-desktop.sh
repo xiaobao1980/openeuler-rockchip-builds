@@ -19,6 +19,9 @@
 #      media-only 跳过 UKUI/lightdm/graphical.target/kiosk，
 #      只留 libplacebo/mpp/rga/ffmpeg-rockchip(锁 9.1)/mpv + mpv-auto 的 KMS 后端链。
 #      libdisplay-info 是 mpv drm VO 硬依赖（解析 EDID），两种模式都编译。
+#   ⑧ --media-cache-only=1（或 MEDIA_CACHE_ONLY=1）：只跑媒体栈现编 → 断言 → 回填
+#      media-cache Release 后立即退出，供独立工作流 build-media-cache.yml 生产缓存；
+#      镜像构建（build-openeuler-desktop.yml / build-openeuler.yml）只消费缓存。
 #
 # 前置：openEuler aarch64 rootfs、arm runner（chroot 原生编译）、root、网络
 # ============================================================================
@@ -32,17 +35,20 @@ ADMIN_USER="${ADMIN_USER:-iot}"
 KIOSK="${KIOSK:-0}"
 KIOSK_VIDEO="${KIOSK_VIDEO:-}"
 MEDIA_ONLY="${MEDIA_ONLY:-0}"
+MEDIA_CACHE_ONLY="${MEDIA_CACHE_ONLY:-0}"
 for a in "$@"; do
   case "$a" in
-    --flavor=*)       : ;;   # 已弃用：桌面环境固定 X11→UKUI，忽略 flavor 参数（兼容旧调用）
-    --mpv-x11=*)      MPV_X11="${a#*=}" ;;
-    --admin-user=*)   ADMIN_USER="${a#*=}" ;;
-    --kiosk=*)        KIOSK="${a#*=}" ;;
-    --kiosk-video=*)  KIOSK_VIDEO="${a#*=}" ;;
-    --media-only=*)   MEDIA_ONLY="${a#*=}" ;;
+    --flavor=*)           : ;;   # 已弃用：桌面环境固定 X11→UKUI，忽略 flavor 参数（兼容旧调用）
+    --mpv-x11=*)          MPV_X11="${a#*=}" ;;
+    --admin-user=*)       ADMIN_USER="${a#*=}" ;;
+    --kiosk=*)            KIOSK="${a#*=}" ;;
+    --kiosk-video=*)      KIOSK_VIDEO="${a#*=}" ;;
+    --media-only=*)       MEDIA_ONLY="${a#*=}" ;;
+    --media-cache-only=*) MEDIA_CACHE_ONLY="${a#*=}" ;;
     *) echo "未知参数: $a" >&2; exit 2 ;;
   esac
 done
+case "$MEDIA_CACHE_ONLY" in 1|true|yes|on|TRUE) MEDIA_CACHE_ONLY=1 ;; *) MEDIA_CACHE_ONLY=0 ;; esac
 
 # DESKTOP=1 表示烘焙 X11(UKUI) 桌面；media-only 置 0（headless，只留媒体栈）
 DESKTOP=1
@@ -220,13 +226,15 @@ git_clone_retry "$MPV_TAG" "$SRC/mpv" https://github.com/mpv-player/mpv.git
 # ---------------------------------------------------------------------------
 # 3. 编译 rkmpp 媒体栈（chroot 内；补丁在宿主对源码打）
 # ---------------------------------------------------------------------------
-# 预编译缓存（本仓库 media-cache Release，自动管理）：
+# 预编译缓存（本仓库 media-cache Release，由独立工作流 build-media-cache.yml 生产）：
 #   6 个组件的编译输入全部可指纹化 —— 各仓 clone 后 HEAD SHA、3 个补丁文件内容、
 #   configure/meson 参数串、openEuler 版本、chroot 内 gcc/glibc/libdrm。
-#   命中：下载 → sha256 → 解包 → ldconfig → 过 media_stack_verify()（与现编同一套断言）；
-#   断言不过按投毒处理：删资产、回退源码编译。未命中：现编 → 断言 → 回填。
-#   开关：MEDIA_CACHE=auto(默认) / off(永不查/不写) / refresh(强制现编并覆盖回填)。
-#   宿主没有 gh/GH_TOKEN/zstd（如本地手工跑）时自动降级为直编，不影响可复现性。
+#   生产：build-media-cache.yml → build-media-cache.sh → 本脚本 --media-cache-only=1，
+#         现编 → 断言 → 打包回填（同一份源码/补丁/工具链，保证键与消费端一致）。
+#   消费：镜像构建下载 → sha256 → 解包 → ldconfig → 过 media_stack_verify()；
+#         断言不过按投毒处理：删资产。未命中不现编，可选自动触发生产流程并等待重试。
+#   开关：MEDIA_CACHE=require(默认，只消费) / off(本地手工直编调试，不回填)；
+#         MEDIA_CACHE_AUTO_TRIGGER=1 时未命中自动触发 build-media-cache.yml。
 # ---------------------------------------------------------------------------
 log "== 编译 rkmpp 媒体栈（libdisplay-info/libplacebo/mpp/rga/ffmpeg-rockchip/mpv）=="
 FFMPEG_LIBDIR=/usr/local/lib/ffmpeg-rkmpp
@@ -372,7 +380,7 @@ media_cache_store() {
   ( cd "$MC_DIR" && sha256sum "$MC_KEY.tar.zst" > "$MC_KEY.tar.zst.sha256" )
   gh release create media-cache -R "$MC_REPO" --prerelease \
     --title "媒体栈预编译缓存（integrate-desktop.sh 自动管理）" \
-    --notes "键 = 各组件源码 SHA + 补丁文件内容 + configure/meson 参数 + 工具链指纹 的 sha256 前 16 位。命中/回填逻辑见 scripts/integrate-desktop.sh（MEDIA_CACHE=auto/off/refresh）。仅供构建链自用，非交付物；断言与现编共用 media_stack_verify()，不过即删。" \
+    --notes "由独立工作流 .github/workflows/build-media-cache.yml 生产（scripts/build-media-cache.sh → integrate-desktop.sh --media-cache-only=1）。键 = 各组件源码 SHA + 补丁文件内容 + configure/meson 参数 + 工具链指纹 的 sha256 前 16 位；仅构建链自用，非交付物。命中/消费逻辑见 scripts/integrate-desktop.sh（MEDIA_CACHE=require/off），断言与现编共用 media_stack_verify()，不过即删。" \
     >/dev/null 2>&1 || true
   if gh release upload media-cache "$MC_DIR/$MC_KEY.tar.zst" "$MC_DIR/$MC_KEY.tar.zst.sha256" \
        -R "$MC_REPO" --clobber >/dev/null 2>&1; then
@@ -447,22 +455,65 @@ cr "ldconfig"
 info "mpv=$(cr '/usr/local/bin/mpv --version 2>/dev/null | head -1')"
 }
 
-# --- 调度：命中秒装；未命中/refresh 现编 → 断言 → 回填 ------------------------
-MC_HIT=0
-if media_cache_on; then
-  if [ "${MEDIA_CACHE:-auto}" = refresh ]; then
-    log "MEDIA_CACHE=refresh：跳过查缓存，强制源码编译并覆盖回填"
-    media_cache_key || warn "缓存键计算失败，本次不回填"
-  elif media_cache_key && media_cache_restore; then
-    MC_HIT=1
-  fi
-fi
-if [ "$MC_HIT" != 1 ]; then
+# --- 未命中时自动触发独立生产流程（可选，消费端 workflow 开 MEDIA_CACHE_AUTO_TRIGGER=1）---
+media_cache_trigger_and_wait() {
+  local prof oe
+  prof=desktop; [ "$MEDIA_ONLY" = 1 ] && prof=media
+  oe="$(sed -n 's/^VERSION=//p' "$R/etc/os-release" | head -1 | tr -d '"')"
+  log "媒体栈缓存未命中 → 触发独立生产流程 build-media-cache.yml（profile=$prof, oe=$oe）"
+  gh workflow run build-media-cache.yml -R "$MC_REPO" \
+      -f oe_version="$oe" -f profile="$prof" >/dev/null \
+    || { warn "触发 build-media-cache.yml 失败"; return 1; }
+  info "等待 $MC_KEY 出现于 media-cache Release（上限 45 分钟）…"
+  for _i in $(seq 1 90); do
+    sleep 30
+    if gh api "repos/$MC_REPO/releases/media-cache/assets" \
+         --jq ".[] | select(.name == \"$MC_KEY.tar.zst.sha256\") | .name" 2>/dev/null | grep -q .; then
+      info "独立生产流程已回填 $MC_KEY"
+      return 0
+    fi
+  done
+  warn "等待媒体栈缓存生产超时"
+  return 1
+}
+
+# --- 调度：生产端只现编回填；消费端只下载校验 --------------------------------
+# 职责拆分（2027-01-02）：
+#   生产 build-media-cache.yml → build-media-cache.sh → --media-cache-only=1：
+#         强制现编 → media_stack_verify() → media_cache_store → exit 0（不烘焙桌面）。
+#   消费 build-openeuler-desktop.yml / build-openeuler.yml：
+#         只走 media_cache_restore()；未命中不现编，显式报错或按开关触发生产流程。
+#   本地手工直编调试：MEDIA_CACHE=off（不查缓存、也不回填）。
+if [ "$MEDIA_CACHE_ONLY" = 1 ]; then
+  log "媒体栈缓存生产模式（--media-cache-only）：源码现编 → 断言 → 回填 media-cache"
+  media_cache_on || die "生产模式缺少 gh/zstd/GH_TOKEN，无法回填（需在 CI 环境运行 build-media-cache.yml）"
+  media_cache_key || die "缓存键计算失败，无法回填"
   media_build_stack
-  media_stack_verify || die "媒体栈产物断言未过（源码现编路径也要过关）"
+  media_stack_verify || die "媒体栈产物断言未过（生产路径必须过关）"
   info "ffmpeg=$(cr '/usr/local/bin/ffmpeg -hide_banner -version 2>/dev/null | head -1')"
-  if media_cache_on && [ -n "$MC_KEY" ]; then media_cache_store; fi
+  media_cache_store
+  log "媒体栈缓存生产完成：$MC_KEY（退出，不烘焙桌面/音频/udev）"
+  exit 0
 fi
+
+MC_HIT=0
+case "${MEDIA_CACHE:-require}" in
+  off|OFF|0)
+    log "MEDIA_CACHE=off：跳过缓存，源码直编（本地调试用，不回填）"
+    media_build_stack
+    media_stack_verify || die "媒体栈产物断言未过（源码现编路径也要过关）"
+    ;;
+  *)
+    if media_cache_on && media_cache_key && media_cache_restore; then
+      MC_HIT=1
+    elif [ "${MEDIA_CACHE_AUTO_TRIGGER:-0}" = 1 ] && media_cache_on && [ -n "$MC_KEY" ]; then
+      if media_cache_trigger_and_wait && media_cache_restore; then
+        MC_HIT=1
+      fi
+    fi
+    [ "$MC_HIT" = 1 ] || die "媒体栈缓存未命中（${MC_KEY:-键计算失败}）：请运行 build-media-cache.yml 生成；本地调试可传 MEDIA_CACHE=off 直编"
+    ;;
+esac
 
 # ---------------------------------------------------------------------------
 # 4. 桌面环境：UKUI(X11)
