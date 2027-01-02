@@ -682,7 +682,8 @@ sub-font-size=35
 sub-auto=fuzzy
 sub-ass-override=force
 # 播放行为
-force-window=immediate
+# 注意：不要加 force-window=immediate —— 实测在 X11/GL 下会让 8K 播放严重劣化
+# （8K AV1 100M：丢帧 2→194/5s，4K AV1 也有 15 左右劣化），已回退。
 reset-on-next-file=pause
 save-position-on-quit=yes
 # HDR10(PQ)→SDR tone-mapping 是 GPU VO 在 4K@60 掉帧主因：同一片 4K@60 实测
