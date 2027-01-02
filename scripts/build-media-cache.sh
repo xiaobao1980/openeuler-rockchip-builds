@@ -22,6 +22,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OE_VER="${1:?用法: $0 <OE_VER:24.03-LTS-SP4> <desktop|media> [WORK_DIR]}"
 PROFILE="${2:-desktop}"
 WORK="${3:-/tmp/media-cache-build}"
+CN_REPO="${CN_REPO:-1}"
 
 log()  { printf '\n\033[1;36m[MEDIA-CACHE] %s\033[0m\n' "$*"; }
 info() { printf '      %s\n' "$*"; }
@@ -94,6 +95,14 @@ vgchange -an >/dev/null 2>&1 || true
 # 及时释放 raw/qcow2，给 6 组件编译腾 runner 磁盘
 rm -f "$WORK/oe.raw" "$WORK/in"/*.qcow2*
 info "rootfs 就绪: $(du -sh "$R" | cut -f1)"
+
+# 与 build-image.sh §6b 完全一致：换源必须在任何 chroot dnf 之前做。
+# 漏掉这步会让生产端与消费端从各自 dnf 源装出不同的 gcc/libdrm，
+# 导致缓存键指纹不同、消费端永远 miss（实测 2f4831e7 vs bfce5d44）。
+if [ "$CN_REPO" = "1" ] && [ -f "$HERE/switch-cn-repo.sh" ]; then
+  log "换国内 dnf 源（与 build-image.sh 6b 对齐，保证工具链指纹一致）"
+  bash "$HERE/switch-cn-repo.sh" "$R" --soft || info "换源脚本非零退出，沿用镜像自带源"
+fi
 
 log "调用 integrate-desktop.sh --media-cache-only=1（现编 → 断言 → 回填）"
 bash "$HERE/integrate-desktop.sh" "$R" --media-cache-only=1 || die "媒体栈生产失败"

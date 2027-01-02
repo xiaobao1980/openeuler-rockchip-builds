@@ -111,6 +111,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GITHUB_TOKEN: ${{ github.token }}
+      # 与 build-image.sh §6b / build-openeuler-desktop.yml 默认一致：
+      # 换源后的 dnf 工具链决定 gcc/glibc/libdrm 指纹，必须与消费端相同
+      CN_REPO: "1"
     steps:
       - uses: actions/checkout@v4
 

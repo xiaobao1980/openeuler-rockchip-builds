@@ -322,11 +322,13 @@ media_cache_key() {
             "$(_sha ffmpeg-rockchip)" "$(_sha mpv)" "$(_sha libplacebo)"
           sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" \
                     "$HERE/ffmpeg-rkmpp-copy-p010.patch" 2>/dev/null
-          printf 'ff_conf=%s\nmpv_conf=%s\nmedia_only=%s\n' "$FF_CONF" "$MPV_CONF" "$MEDIA_ONLY"
+          printf 'ff_conf=%s\nmpv_conf=%s\nmedia_only=%s\ncn_repo=%s\n' \
+            "$FF_CONF" "$MPV_CONF" "$MEDIA_ONLY" "${CN_REPO:-1}"
           printf 'gcc=%s\nglibc=%s\nlibdrm=%s\n' \
             "$(cr 'gcc --version | head -1')" "$(cr 'ldd --version | head -1')" "$(cr 'pkg-config --modversion libdrm')"
-        } | sha256sum | awk '{print substr($1,1,16)}') || return 1
+        } | tee /tmp/media-cache-fingerprint | sha256sum | awk '{print substr($1,1,16)}') || return 1
   [ -n "$fp" ] || return 1
+  info "缓存键指纹明细: $(tr '\n' ' ' < /tmp/media-cache-fingerprint)"
   MC_KEY="rkmedia-ff${FFMPEG_TAG}-mpv${MPV_TAG}-${fp}"
   info "媒体栈缓存键: $MC_KEY"
 }
@@ -465,7 +467,18 @@ info "mpv=$(cr '/usr/local/bin/mpv --version 2>/dev/null | head -1')"
 media_cache_trigger_and_wait() {
   local prof oe
   prof=desktop; [ "$MEDIA_ONLY" = 1 ] && prof=media
-  oe="$(sed -n 's/^VERSION=//p' "$R/etc/os-release" | head -1 | tr -d '"')"
+  if [ "${CN_REPO:-1}" != 1 ]; then
+    warn "CN_REPO=${CN_REPO:-1} 与独立流程默认 CN_REPO=1 不同，跳过自动触发（避免反复 miss）"
+    return 1
+  fi
+  # openEuler /etc/os-release 的 VERSION 形如 "24.03 (LTS-SP4)"，
+  # 而 build-media-cache.yml 的 oe_version choice 是 "24.03-LTS-SP4"，必须转换后传参
+  oe="$(sed -n 's/^VERSION=//p' "$R/etc/os-release" | head -1 | tr -d '"' \
+        | sed -E 's/[[:space:]]*\(/-/; s/\)//; s/[[:space:]]+/-/g')"
+  case "$oe" in
+    24.03-LTS-SP4|24.03-LTS-SP3|24.03-LTS-SP2|24.03-LTS) ;;
+    *) warn "oe_version=$oe 不在 build-media-cache.yml 允许列表，跳过自动触发"; return 1 ;;
+  esac
   log "媒体栈缓存未命中 → 触发独立生产流程 build-media-cache.yml（profile=$prof, oe=$oe）"
   gh workflow run build-media-cache.yml -R "$MC_REPO" \
       -f oe_version="$oe" -f profile="$prof" >/dev/null \
