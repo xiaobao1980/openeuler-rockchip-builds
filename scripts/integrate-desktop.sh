@@ -278,6 +278,17 @@ cd "$SRC/ffmpeg-rockchip" && git apply --check "$HERE/ffmpeg-rkmpp-copy-p010.pat
 log "应用 ffmpeg rkmpp 10bit 拷回 P010 补丁"
 ( cd "$SRC/ffmpeg-rockchip" && git apply "$HERE/ffmpeg-rkmpp-copy-p010.patch" ) \
   || die "ffmpeg-rkmpp-copy-p010.patch 应用失败"
+# 【2027-01-02 ffmpeg-rkmpp-hwconfig.patch】修 mpv 对 MPEG-TS HEVC 回退软解：
+#   rkmpp_dec_hw_configs 声明了 HW_FRAMES_CTX 但 .hwaccel=NULL，mpv vd_lavc.c 的
+#   init_generic_hwaccel() 调 avcodec_get_hw_frames_parameters() 必返 ENOENT
+#   （实测日志 hevc_rkmpp: ff_get_format failed: -1 → 4 片 TS HEVC 软解）；
+#   去掉 HW_FRAMES_CTX、保留 HW_DEVICE_CTX|INTERNAL 后，mpv 改走 hw_device_ctx 路径，
+#   rkmpp 解码器内部自建 hwframe（Kodi DRM-Prime 已证明该路径可用）。
+cd "$SRC/ffmpeg-rockchip" && git apply --check "$HERE/ffmpeg-rkmpp-hwconfig.patch" \
+  || die "ffmpeg-rkmpp-hwconfig.patch 应用检查失败（上游已修或代码漂移，需人工核对）"
+log "应用 ffmpeg rkmpp hwconfig 补丁（去 HW_FRAMES_CTX，修 TS HEVC 软解）"
+( cd "$SRC/ffmpeg-rockchip" && git apply "$HERE/ffmpeg-rkmpp-hwconfig.patch" ) \
+  || die "ffmpeg-rkmpp-hwconfig.patch 应用失败"
 
 cd "$SRC/mpv" && git checkout "$MPV_TAG" 2>/dev/null
 log "应用 rkmpp 后端补丁"
@@ -321,7 +332,8 @@ media_cache_key() {
             "$(_sha libdisplay-info)" "$(_sha mpp)" "$(_sha rkrga)" \
             "$(_sha ffmpeg-rockchip)" "$(_sha mpv)" "$(_sha libplacebo)"
           sha256sum "$HERE/mpp.patch" "$HERE/vd_lavc-rkmpp-drm.patch" \
-                    "$HERE/ffmpeg-rkmpp-copy-p010.patch" 2>/dev/null
+                    "$HERE/ffmpeg-rkmpp-copy-p010.patch" \
+                    "$HERE/ffmpeg-rkmpp-hwconfig.patch" 2>/dev/null
           printf 'ff_conf=%s\nmpv_conf=%s\nmedia_only=%s\ncn_repo=%s\n' \
             "$FF_CONF" "$MPV_CONF" "$MEDIA_ONLY" "${CN_REPO:-1}"
           printf 'gcc=%s\nglibc=%s\nlibdrm=%s\n' \
@@ -658,6 +670,12 @@ cache=yes
 cache-secs=60
 demuxer-max-bytes=50M
 sub-font-size=35
+# HDR10(PQ)→SDR tone-mapping 是 GPU VO 在 4K@60 掉帧主因：同一片 4K@60 实测
+# HEVC HDR10 90M 默认丢 112 → clip 丢 8；AV1 HDR10 50M 默认丢 122 → clip 丢 63。
+# SDR 片源不受影响；代价是高光直接裁切、HDR 层次变弱。要保留 HDR 层次优先走
+# Kodi GBM DRM-Prime（独立 video plane 直出，4K HDR 106 片实测 0 丢帧）。
+tone-mapping=clip
+hdr-compute-peak=no
 # 10bit(NV15) 硬解由 ffmpeg-rkmpp-copy-p010.patch（拷回 P010）+ 零拷贝 NV15 直出解决；
 # 不再全局挂 vf=lavfi=[scale_rkrga=force_yuv=8bit]：该滤镜是无 GPU KMS 直出的兜底，
 # RK3576 vendor 6.1 上在 mpv 滤镜图里建立失败（Disabling filter scale_rkrga.00），
@@ -1381,6 +1399,31 @@ if [ "$def" = "alsa_output.platform-dp0-sound.stereo-fallback" ]; then
     pactl set-default-sink alsa_output.platform-hdmi1-sound.stereo-fallback
   fi
 fi
+
+# 3) HDMI 口 ↔ sink 对齐（换线/热插后默认 sink 可能仍指未插线的口 → 无声）：
+#    A-1 = platform-hdmi0-sound，A-2 = platform-hdmi1-sound。
+#    只纠偏「默认 sink 是数字口（dp0/hdmi0/hdmi1）但当前没接线的 HDMI 口」，
+#    用户主动选的 3.5mm（rt5616）不动。
+hdmi_sink_for() {
+  [ "$(cat "/sys/class/drm/card0-HDMI-A-$1/status" 2>/dev/null)" = connected ] || return 1
+  case "$1" in
+    1) echo alsa_output.platform-hdmi0-sound.stereo-fallback ;;
+    2) echo alsa_output.platform-hdmi1-sound.stereo-fallback ;;
+  esac
+}
+want="$(hdmi_sink_for 1 || true)"
+[ -n "$want" ] || want="$(hdmi_sink_for 2 || true)"
+if [ -n "$want" ]; then
+  case "$def" in
+    alsa_output.platform-dp0-sound*|alsa_output.platform-hdmi0-sound*|alsa_output.platform-hdmi1-sound*)
+      if [ "$def" != "$want" ]; then
+        pactl set-default-sink "$want" 2>/dev/null || true
+        logger -t rk-audio-fix "默认 sink $def → $want（按 DRM 实际连接纠正）" 2>/dev/null || true
+      fi
+      pactl set-sink-mute "$want" 0 2>/dev/null || true
+      ;;
+  esac
+fi
 AUDEOF
 chmod 755 "$R/usr/local/bin/rk-audio-fix.sh"
 mkdir -p "$R/etc/xdg/autostart"
@@ -1525,8 +1568,14 @@ apply() {
   logger -t rk-dual-display '双 HDMI 并排：HDMI-1 primary +0+0，HDMI-2 +1920+0' 2>/dev/null || :
 }
 
+audio_fix() {
+  [ -x /usr/local/bin/rk-audio-fix.sh ] || return 0
+  /usr/local/bin/rk-audio-fix.sh >/dev/null 2>&1 || :
+}
+
 apply
-# 轻量热插监听（单实例，每 3 秒比对 connector 状态签名，变化时延迟 2s 重排）
+audio_fix
+# 轻量热插监听（单实例，每 3 秒比对 connector 状态签名，变化时延迟 2s 重排 + 复置音频）
 (
   LOCK="${XDG_RUNTIME_DIR:-/tmp}/rk-dual-display.lock"
   exec 9>"$LOCK" 2>/dev/null || exit 0
@@ -1538,6 +1587,7 @@ apply
     last="$now"
     sleep 2
     apply
+    audio_fix
   done
 ) </dev/null >/dev/null 2>&1 &
 DDAEOF

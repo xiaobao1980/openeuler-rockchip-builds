@@ -63,6 +63,7 @@ on:
       - "scripts/mpp.patch"
       - "scripts/vd_lavc-rkmpp-drm.patch"
       - "scripts/ffmpeg-rkmpp-copy-p010.patch"
+      - "scripts/ffmpeg-rkmpp-hwconfig.patch"
   schedule:
     - cron: "17 3 * * 1"
 
