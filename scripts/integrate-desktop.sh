@@ -378,9 +378,12 @@ media_cache_store() {
   ( cd "$R" && tar -cf - --no-recursion --null -T "$fl" ) | zstd -q -T0 -12 -o "$MC_DIR/$MC_KEY.tar.zst" \
     || { warn "缓存打包压缩失败，跳过回填"; return 0; }
   ( cd "$MC_DIR" && sha256sum "$MC_KEY.tar.zst" > "$MC_KEY.tar.zst.sha256" )
-  gh release create media-cache -R "$MC_REPO" --prerelease \
-    --title "媒体栈预编译缓存（integrate-desktop.sh 自动管理）" \
-    --notes "由独立工作流 .github/workflows/build-media-cache.yml 生产（scripts/build-media-cache.sh → integrate-desktop.sh --media-cache-only=1）。键 = 各组件源码 SHA + 补丁文件内容 + configure/meson 参数 + 工具链指纹 的 sha256 前 16 位；仅构建链自用，非交付物。命中/消费逻辑见 scripts/integrate-desktop.sh（MEDIA_CACHE=require/off），断言与现编共用 media_stack_verify()，不过即删。" \
+  local title="媒体栈预编译缓存（build-media-cache.yml 独立生产）"
+  local notes="由独立工作流 .github/workflows/build-media-cache.yml 生产（scripts/build-media-cache.sh → integrate-desktop.sh --media-cache-only=1）。键 = 各组件源码 SHA + 补丁文件内容 + configure/meson 参数 + 工具链指纹 的 sha256 前 16 位；仅构建链自用，非交付物。消费逻辑见 scripts/integrate-desktop.sh（MEDIA_CACHE=require/off，缺失时可由 MEDIA_CACHE_AUTO_TRIGGER=1 自动触发独立生产流程）；断言与现编共用 media_stack_verify()，不过即删。desktop 与 media 两档 profile 各对应一把独立缓存键。"
+  # Release 已存在时 create 只会报错，必须再 edit 一次刷新标题与说明（否则文案永远停在首次创建的旧版）
+  gh release create media-cache -R "$MC_REPO" --prerelease --title "$title" --notes "$notes" \
+    >/dev/null 2>&1 || true
+  gh release edit media-cache -R "$MC_REPO" --title "$title" --notes "$notes" \
     >/dev/null 2>&1 || true
   if gh release upload media-cache "$MC_DIR/$MC_KEY.tar.zst" "$MC_DIR/$MC_KEY.tar.zst.sha256" \
        -R "$MC_REPO" --clobber >/dev/null 2>&1; then
