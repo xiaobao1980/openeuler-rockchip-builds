@@ -392,11 +392,14 @@ media_cache_store() {
     warn "缓存上传失败（不影响本次产物）"
     return 0
   fi
-  # 剪枝：tar 与 sha 各按最新 24 份保留（资产 id 单调增，倒序截尾）
+  # 剪枝：新包替换老包 —— desktop/media 两档 profile 各保留最新 1 份，
+  # 因此 tar 与 sha 各按最新 2 份保留（资产 id 单调增，倒序截尾）。
+  # 两 profile 并行生产时，后完成者会把先完成者留下的旧资产一并清掉；
+  # 单 profile 触发刷新时也不会误删另一 profile 的最新缓存。
   for n in .tar.zst .tar.zst.sha256; do
     for id in $(gh api "repos/$MC_REPO/releases/media-cache/assets" \
                   --jq ".[] | select(.name | endswith(\"$n\")) | \"\(.id) \(.name)\"" \
-                  | sort -rn | awk 'NR>24{print $1}'); do
+                  | sort -rn | awk 'NR>2{print $1}'); do
       gh api -X DELETE "repos/$MC_REPO/releases/assets/$id" >/dev/null 2>&1 || true
     done
   done
