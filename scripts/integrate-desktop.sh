@@ -1631,8 +1631,26 @@ audio_fix() {
   /usr/local/bin/rk-audio-fix.sh >/dev/null 2>&1 || :
 }
 
+# 会话启动兜底：Xorg 新会话在 4K 屏上默认选 30Hz，若用户没有手动改过（还是 30Hz 默认值）
+# 就抬到 60Hz；已经是 50/59.94/60 等其它刷新率时不动（尊重手动/内容选择）。
+ensure_60hz() {
+  local q on mode rate
+  q="$(xrandr --query 2>/dev/null)" || return 0
+  on="$(printf '%s\n' "$q" | awk '/ connected primary /{print $1; exit}')"
+  [ -n "$on" ] || return 0
+  read -r mode rate < <(printf '%s\n' "$q" | awk -v o="$on" '$1==o{f=1;next} f&&/^[^ ]/{exit} f&&/\*/{for(i=1;i<=NF;i++) if($i ~ /\*/){x=$i; gsub(/[*+]/,"",x); print $1, x; exit}}')
+  [ -n "${mode:-}" ] || return 0
+  case "$rate" in
+    30|30.*)
+      # 注意：只给 --rate 60 不带 --mode 时 xrandr 会返回成功但不切（实测），必须带 --mode
+      xrandr --output "$on" --mode "$mode" --rate 60 --primary 2>/dev/null &&
+        logger -t rk-dual-display "会话默认 30Hz → 抬到 60Hz：$on ($mode)" 2>/dev/null || : ;;
+  esac
+}
+
 apply
 audio_fix
+ensure_60hz
 # 轻量热插监听（单实例，每 3 秒比对 connector 状态签名，变化时延迟 2s 重排 + 复置音频；
 # 另每 ~21 秒幂等兜底一次，防 DRM 已更新而 X 侧 query 晚一步导致漏判）
 (
