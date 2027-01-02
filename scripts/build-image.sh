@@ -597,8 +597,21 @@ UNIT
       "$R/etc/systemd/system/multi-user.target.wants/chronyd.service"
     _CC="$R/etc/chrony.conf"
     [ -f "$_CC" ] || _CC="$R/etc/chrony/chrony.conf"
-    if [ -f "$_CC" ] && ! grep -q '^makestep' "$_CC"; then
-      echo 'makestep 1.0 3' >> "$_CC"
+    if [ -f "$_CC" ]; then
+      # openEuler 默认 pool.ntp.org 在 fake-ip 代理网络里解析到 198.18.0.0/15
+      # （chrony 实测拿到 198.18.0.13 不可达）→ 校时一直不生效、时间停在 RTC 旧值。
+      # 改国内直连源（aliyun / tencent），原 pool 行注释保留。
+      if grep -qE '^pool[[:space:]]+pool\.ntp\.org' "$_CC"; then
+        sed -i -E 's|^([[:space:]]*pool[[:space:]]+pool\.ntp\.org.*)$|# \1|' "$_CC"
+        {
+          echo 'server ntp.aliyun.com iburst'
+          echo 'server ntp1.aliyun.com iburst'
+          echo 'server time1.cloud.tencent.com iburst'
+        } >> "$_CC"
+      fi
+      if ! grep -q '^makestep' "$_CC"; then
+        echo 'makestep 1.0 3' >> "$_CC"
+      fi
     fi
     info "chronyd 已预置开机自启（makestep 大钟差直接跳变）"
   else
@@ -855,8 +868,21 @@ if [ ! -x "$R/usr/sbin/chronyd" ] && [ "$TIMESYNC_BOOT" = "1" ]; then
       "$R/etc/systemd/system/multi-user.target.wants/chronyd.service"
     _CC="$R/etc/chrony.conf"
     [ -f "$_CC" ] || _CC="$R/etc/chrony/chrony.conf"
-    if [ -f "$_CC" ] && ! grep -q '^makestep' "$_CC"; then
-      echo 'makestep 1.0 3' >> "$_CC"
+    if [ -f "$_CC" ]; then
+      # openEuler 默认 pool.ntp.org 在 fake-ip 代理网络里解析到 198.18.0.0/15
+      # （chrony 实测拿到 198.18.0.13 不可达）→ 校时一直不生效、时间停在 RTC 旧值。
+      # 改国内直连源（aliyun / tencent），原 pool 行注释保留。
+      if grep -qE '^pool[[:space:]]+pool\.ntp\.org' "$_CC"; then
+        sed -i -E 's|^([[:space:]]*pool[[:space:]]+pool\.ntp\.org.*)$|# \1|' "$_CC"
+        {
+          echo 'server ntp.aliyun.com iburst'
+          echo 'server ntp1.aliyun.com iburst'
+          echo 'server time1.cloud.tencent.com iburst'
+        } >> "$_CC"
+      fi
+      if ! grep -q '^makestep' "$_CC"; then
+        echo 'makestep 1.0 3' >> "$_CC"
+      fi
     fi
     info "chrony 已补装并预置开机自启（makestep 大钟差跳变）"
   else

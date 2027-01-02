@@ -156,6 +156,8 @@ if [ "${TIMESYNC_BOOT:-1}" = "1" ]; then
       "[ -L '$MP/etc/systemd/system/multi-user.target.wants/chronyd.service' ]"
     chk "chrony 配置含 makestep（大钟差跳变）" \
       "grep -q '^makestep' '$MP/etc/chrony.conf' || grep -q '^makestep' '$MP/etc/chrony/chrony.conf'"
+    chk "chrony 已换国内 NTP 源（非 pool.ntp.org）" \
+      "{ grep -q '^server ntp.aliyun.com' '$MP/etc/chrony.conf' || grep -q '^server ntp.aliyun.com' '$MP/etc/chrony/chrony.conf'; } && { ! grep -qE '^pool[[:space:]]+pool\.ntp\.org' '$MP/etc/chrony.conf' && ! grep -qE '^pool[[:space:]]+pool\.ntp\.org' '$MP/etc/chrony/chrony.conf'; }"
   fi
 else
   echo "（TIMESYNC_BOOT=0，跳过开机校时校验）"
