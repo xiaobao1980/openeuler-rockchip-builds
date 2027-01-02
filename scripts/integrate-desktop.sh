@@ -398,9 +398,11 @@ media_cache_store() {
   # 因此 tar 与 sha 各按最新 2 份保留（资产 id 单调增，倒序截尾）。
   # 两 profile 并行生产时，后完成者会把先完成者留下的旧资产一并清掉；
   # 单 profile 触发刷新时也不会误删另一 profile 的最新缓存。
+  # 注意：GitHub REST 列资产只认 release_id，没有按 tag 的 /assets 端点；
+  # 用 releases/tags/media-cache 返回体的 .assets[] 读取（别写 releases/media-cache/assets）。
   for n in .tar.zst .tar.zst.sha256; do
-    for id in $(gh api "repos/$MC_REPO/releases/media-cache/assets" \
-                  --jq ".[] | select(.name | endswith(\"$n\")) | \"\(.id) \(.name)\"" \
+    for id in $(gh api "repos/$MC_REPO/releases/tags/media-cache" \
+                  --jq ".assets[] | select(.name | endswith(\"$n\")) | \"\(.id) \(.name)\"" \
                   | sort -rn | awk 'NR>2{print $1}'); do
       gh api -X DELETE "repos/$MC_REPO/releases/assets/$id" >/dev/null 2>&1 || true
     done
@@ -486,8 +488,8 @@ media_cache_trigger_and_wait() {
   info "等待 $MC_KEY 出现于 media-cache Release（上限 45 分钟）…"
   for _i in $(seq 1 90); do
     sleep 30
-    if gh api "repos/$MC_REPO/releases/media-cache/assets" \
-         --jq ".[] | select(.name == \"$MC_KEY.tar.zst.sha256\") | .name" 2>/dev/null | grep -q .; then
+    if gh api "repos/$MC_REPO/releases/tags/media-cache" \
+         --jq ".assets[] | select(.name == \"$MC_KEY.tar.zst.sha256\") | .name" 2>/dev/null | grep -q .; then
       info "独立生产流程已回填 $MC_KEY"
       return 0
     fi
