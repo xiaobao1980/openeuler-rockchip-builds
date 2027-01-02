@@ -676,12 +676,23 @@ cat > "$R/usr/local/bin/mpv-auto" <<'EOF'
 # 覆盖入口：
 #   MPV_AUTO_BACKEND=<名>  钉死单后端、不降级（板级对比实测用）
 #   MPV_AUTO_CONNECTOR / MPV_AUTO_MODE  覆盖 KMS 输出（默认 HDMI-A-1 / mode 1）
-#   MPV_AUTO_STATE=<路径>  记录最终后端，默认 /run/mpv-auto.backend
+#   MPV_AUTO_STATE=<路径>  记录最终后端，默认 $XDG_RUNTIME_DIR/mpv-auto.backend
+#                          （普通用户可写；XDG_RUNTIME_DIR 缺失/不可写时退回 /tmp）
 set -u
 MPV="$(command -v mpv 2>/dev/null || echo /usr/local/bin/mpv)"
 CONN="${MPV_AUTO_CONNECTOR:-HDMI-A-1}"
 MODE="${MPV_AUTO_MODE:-1}"
-STATE="${MPV_AUTO_STATE:-/run/mpv-auto.backend}"
+# /run 根目录只有 root 可写，iot 等普通用户播放时写 /run/mpv-auto.backend 必报
+# Permission denied，导致后端缓存失效每次都白撞前几级；改用会话私有 runtime 目录。
+default_state() {
+  local d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [ -d "$d" ] && [ -w "$d" ]; then
+    printf '%s/mpv-auto.backend' "$d"
+  else
+    printf '%s/mpv-auto-%s.backend' "${TMPDIR:-/tmp}" "$(id -u)"
+  fi
+}
+STATE="${MPV_AUTO_STATE:-$(default_state)}"
 LOG="$(mktemp "${TMPDIR:-/tmp}/mpv-auto.XXXXXX")"
 trap 'rm -f "$LOG"' EXIT
 say() { printf 'mpv-auto: %s\n' "$*" >&2; }
@@ -739,7 +750,7 @@ for b in "${chain[@]}"; do
   "$MPV" "${opts[@]}" "$@" 2>&1 | tee -a "$LOG"
   rc=${PIPESTATUS[0]}
   if [ "$rc" -eq 0 ]; then
-    printf '%s\n' "$b" > "$STATE" 2>/dev/null || :
+    printf '%s\n' "$b" > "$STATE" 2>/dev/null || say "状态文件不可写：$STATE（不影响本次播放）"
     exit 0
   fi
   # mpv 打出 "VO: [xxx] WxH ..." 就说明显示后端真建起来了，失败在片源/其它环节
